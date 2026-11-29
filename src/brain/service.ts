@@ -14,6 +14,7 @@ import { getEmbedder, toPgVector } from '../providers/embed.js';
 import { renderBrief, renderBriefDetailed, similar, type LastSession, type RecalledLesson, type RecalledSession } from './brief.js';
 import { briefBudget, decide, lessonClass, planGate, LESSON_CLASSES, type Decision, type InjectionRecord, type Profile, type ReportRow } from './gating.js';
 import { buildIntentPack, renderIntent, type IntentPack } from './intent.js';
+import { proposeMerges, type ConsolidationLesson } from './consolidate.js';
 import { getLlm } from '../providers/llm.js';
 import type { LessonCandidate } from './extract.js';
 import { fingerprintText } from './fingerprint.js';
@@ -111,6 +112,9 @@ export interface BrainApi {
   rules(project: string | null, target: 'markdown' | 'cursor'): Promise<string>;
   profiles(): Promise<Profile[]>;
   evidence(id: string): Promise<LessonEvidence>;
+  proposeConsolidation(project: string | null): Promise<ProposalRow[]>;
+  proposals(status: string, project?: string | null): Promise<ProposalRow[]>;
+  decideProposal(id: string, decision: 'apply' | 'reject'): Promise<{ id: string; status: string; kept?: string }>;
   intent(input: IntentInput): Promise<{ pack: IntentPack; markdown: string }>;
   markStale(ids: string[], reason: string): Promise<{ marked: number }>;
   setProfile(p: ProfileInput): Promise<Profile>;
@@ -322,6 +326,49 @@ export const brain: BrainApi = {
       ).catch(() => undefined);
     }
     return { pack, markdown: renderIntent(pack) };
+  },
+
+  async proposeConsolidation(project) {
+    let q = queryWatchtower('lessons')
+      .select('id, project_slug, kind, title, error_type, status, origin, session_count, first_seen_at, approved_at')
+      .not('status', 'in', '(dismissed,superseded)')
+      .limit(2000);
+    q = project === null ? q : q.eq('project_slug', project);
+    const { data, error } = await q;
+    if (error !== null) throw new Error(`load lessons failed: ${error.message}`);
+    const found = proposeMerges((data ?? []) as ConsolidationLesson[]);
+    if (found.length > 0) {
+      const { error: insErr } = await queryWatchtower('lesson_proposals').upsert(found, { onConflict: 'target_id,source_ids', ignoreDuplicates: true });
+      if (insErr !== null) throw new Error(`save proposals failed: ${insErr.message}`);
+    }
+    return this.proposals('proposed', project);
+  },
+
+  async proposals(status, project?: string | null) {
+    let q = queryWatchtower('lesson_proposals').select('id, kind, project_slug, target_id, source_ids, similarity, reason, status, created_at').eq('status', status).order('created_at', { ascending: false }).limit(200);
+    if (project !== undefined && project !== null) q = q.eq('project_slug', project);
+    const { data, error } = await q;
+    if (error !== null) throw new Error(`load proposals failed: ${error.message}`);
+    const rows = (data ?? []) as ProposalRow[];
+    const ids = [...new Set(rows.flatMap((r) => [r.target_id, ...r.source_ids]))];
+    if (ids.length > 0) {
+      const { data: ls } = await queryWatchtower('lessons').select('id, title, session_count').in('id', ids);
+      const byId = new Map(((ls ?? []) as Array<{ id: string; title: string; session_count: number }>).map((l) => [l.id, l]));
+      for (const r of rows) r.titles = [r.target_id, ...r.source_ids].map((id) => byId.get(id)?.title ?? id);
+    }
+    return rows;
+  },
+
+  async decideProposal(id, decision) {
+    if (decision === 'apply') {
+      const { data, error } = await rpcWatchtower('apply_merge', { p_proposal_id: id });
+      if (error !== null) throw new Error(`apply_merge failed: ${error.message}`);
+      return { id, status: 'applied', kept: String(data) };
+    }
+    const { data, error } = await queryWatchtower('lesson_proposals').update({ status: 'rejected', decided_at: new Date().toISOString() }).eq('id', id).eq('status', 'proposed').select('id').maybeSingle();
+    if (error !== null) throw new Error(`reject failed: ${error.message}`);
+    if (data === null) throw new NotFoundError(`no open proposal ${id}`);
+    return { id, status: 'rejected' };
   },
 
   async evidence(id) {
@@ -598,6 +645,20 @@ async function logInjections(
     rows.map((r) => ({ session_id: sessionId, session_key: sessionKey, project_slug: project, model, harness, channel, arm: r.arm, lesson_class: r.lesson_class, presentation: r.presentation, lesson_ids: r.lesson_ids, chars: r.chars })),
   );
   if (error !== null) throw new Error(error.message);
+}
+
+export interface ProposalRow {
+  id: string;
+  kind: string;
+  project_slug: string | null;
+  target_id: string;
+  source_ids: string[];
+  similarity: number;
+  reason: string;
+  status: string;
+  created_at: string;
+  /** Kept lesson first, then the ones merged into it. */
+  titles?: string[];
 }
 
 export interface LessonEvidence {

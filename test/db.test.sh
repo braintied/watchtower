@@ -312,4 +312,26 @@ if [ -f "$ROOT/dist/cli.mjs" ]; then
 fi
 pass "intent: preferences, earlier ideas from another tool, pitfalls, verification commands and open questions; MCP, CLI; logged for measurement"
 
+# ─── consolidation: proposed, applied by a person, evidence preserved ───────
+CP="$P-merge"
+i=0
+for w in "Raising the timeout did not work." "Raising the timeout does not work either." "Raising the timeouts did not work."; do
+  i=$((i + 1))
+  post /webhooks/session "$(jq -n -c --arg p "$CP" --arg w "$w" --arg i "$i" '{session_key: ("claude:" + $p + "-" + $i), source: "claude_code", project_slug: $p, metadata: {raw_content: ("[assistant] " + $w)}}')" >/dev/null
+done
+PR=$(post /api/consolidate "$(jq -n -c --arg p "$CP" '{project: $p}')")
+printf '%s' "$PR" | jq -e '.proposals | length == 1 and (.[0].source_ids | length) == 2' >/dev/null || fail "consolidation proposal: $PR"
+get "/api/recall?project=$CP" | jq -e '[.lessons[] | select(.kind == "dead_end" and .scope == "project")] | length == 3' >/dev/null || fail "a proposal changed lessons before it was applied"
+PID=$(printf '%s' "$PR" | jq -r '.proposals[0].id')
+KEEP=$(post "/api/proposals/$PID/apply" '{}' | jq -r .kept)
+AFTER=$(get "/api/recall?project=$CP")
+printf '%s' "$AFTER" | jq -e --arg k "$KEEP" '[.lessons[] | select(.kind == "dead_end" and .scope == "project")] | length == 1 and .[0].id == $k and .[0].session_count == 3' >/dev/null || fail "merge: $AFTER"
+# The merged-away wording recurs: its evidence goes to the kept lesson.
+post /webhooks/session "$(jq -n -c --arg p "$CP" '{session_key: ("claude:" + $p + "-4"), source: "claude_code", project_slug: $p, metadata: {raw_content: "[assistant] Raising the timeouts did not work."}}')" >/dev/null
+get "/api/recall?project=$CP" | jq -e --arg k "$KEEP" '[.lessons[] | select(.id == $k)][0].session_count == 4' >/dev/null || fail "recurrence after merge did not reach the kept lesson"
+CODE=$(curl -s -o /dev/null -w '%{http_code}' "${AUTH[@]}" -X POST "$B/api/proposals/$PID/apply" -H 'Content-Type: application/json' -d '{}')
+[ "$CODE" = "500" ] || [ "$CODE" = "409" ] || fail "applying twice got $CODE"
+post /api/consolidate "$(jq -n -c --arg p "$CP" '{project: $p}')" | jq -e '.proposals | length == 0' >/dev/null || fail "re-proposed after applying"
+pass "consolidation: proposed without changing anything, applied by a person, evidence moved, recurrences follow the merge"
+
 echo "all integration tests passed ($P)"

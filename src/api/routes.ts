@@ -124,6 +124,39 @@ export function brainRoutes(): Hono {
     }
   });
 
+  // Consolidation is proposed by anyone with the token and decided by a person.
+  // There is no MCP tool for it.
+  api.post('/consolidate', async (c) => {
+    const body = (await readJson(c)) as { project?: string | null } | undefined;
+    try {
+      return c.json({ proposals: await brain.proposeConsolidation(body?.project ?? null) });
+    } catch (err) {
+      return fail(c, err);
+    }
+  });
+
+  api.get('/proposals', async (c) => {
+    const status = param(c, 'status') ?? 'proposed';
+    if (!['proposed', 'applied', 'rejected'].includes(status)) return c.json({ error: 'status must be proposed, applied or rejected' }, 400);
+    try {
+      return c.json({ proposals: await brain.proposals(status) });
+    } catch (err) {
+      return fail(c, err);
+    }
+  });
+
+  api.post('/proposals/:id/:decision', async (c) => {
+    const id = c.req.param('id');
+    const decision = c.req.param('decision');
+    if (!z.uuid().safeParse(id).success) return c.json({ error: 'id must be a uuid' }, 400);
+    if (decision !== 'apply' && decision !== 'reject') return c.json({ error: 'apply or reject' }, 400);
+    try {
+      return c.json(await brain.decideProposal(id, decision));
+    } catch (err) {
+      return fail(c, err);
+    }
+  });
+
   api.post('/intent', async (c) => {
     const parsed = IntentInputSchema.safeParse(await readJson(c));
     if (!parsed.success) return c.json({ error: 'Validation failed', issues: z.treeifyError(parsed.error) }, 400);

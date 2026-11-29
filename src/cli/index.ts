@@ -336,6 +336,34 @@ async function cmdGating(a: Args): Promise<void> {
   }
 }
 
+async function cmdConsolidate(a: Args): Promise<void> {
+  const api = httpBrain(BASE, TOKEN);
+  const apply = flag(a, 'apply');
+  const reject = flag(a, 'reject');
+  if (reject !== undefined) {
+    process.stdout.write(`${JSON.stringify(await api.decideProposal(reject, 'reject'))}\n`);
+    return;
+  }
+  const proposals = await api.proposeConsolidation(flag(a, 'project') === 'all' ? null : (flag(a, 'project') ?? currentProject(a)));
+  if (proposals.length === 0) {
+    process.stdout.write('No near-duplicate lessons to merge.\n');
+    return;
+  }
+  for (const p of proposals) {
+    const [keep, ...merge] = p.titles ?? [];
+    process.stdout.write(`${p.id}  ${p.project_slug ?? '(all projects)'}  ${p.reason}\n  keep:  ${keep ?? p.target_id}\n${merge.map((t) => `  merge: ${t}`).join('\n')}\n`);
+  }
+  if (apply !== undefined) {
+    const ids = apply === 'all' ? proposals.map((p) => p.id) : [apply];
+    for (const id of ids) {
+      const r = await api.decideProposal(id, 'apply');
+      process.stdout.write(`applied ${r.id}: kept ${r.kept}\n`);
+    }
+  } else {
+    process.stdout.write(`\nReview, then: watchtower consolidate --apply ID|all   (or --reject ID)\n`);
+  }
+}
+
 async function cmdIntent(a: Args): Promise<void> {
   const instruction = a._.slice(1).join(' ').trim() || (process.stdin.isTTY ? '' : readFileSync(0, 'utf8').trim());
   if (instruction.length < 3) die('usage: watchtower intent "what you want done" [--project NAME] [--files a.ts,b.ts] [--refine] [--json]   (or pipe the request on stdin)');
@@ -517,6 +545,7 @@ const HELP = `watchtower ${WATCHTOWER_VERSION}
   gating set CLASS MODEL HARNESS pilot|on|index_only|off [--presentation full|index] [--holdout 0.15]
   export-rules [--target auto|claude|claude-md|agents|cursor] [--project NAME] [--write] [--dir PATH]
   intent "REQUEST" [--project NAME] [--files a,b] [--refine] [--json]   a task brief from your history; pipe it into any agent
+  consolidate [--project NAME|all] [--apply ID|all] [--reject ID]   merge near-duplicate lessons (proposed, then applied by you)
   check [--project NAME] [--dir PATH] [--apply]   find lessons about files that no longer exist
   forget SESSION_KEY --yes
   install-shell [--shell zsh|bash]
@@ -557,6 +586,8 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
       return cmdCheck(a);
     case 'intent':
       return cmdIntent(a);
+    case 'consolidate':
+      return cmdConsolidate(a);
     case 'export-rules':
       return cmdExportRules(a);
     case 'forget':

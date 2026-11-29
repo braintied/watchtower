@@ -9,7 +9,7 @@
  */
 
 import type { RecalledLesson, RecalledSession } from '../brain/brief.js';
-import type { BrainApi, IntentInput, LessonEvidence, LessonPatch, NewLesson, ProfileInput, RecallInput, TurnHit, TurnSearch } from '../brain/service.js';
+import type { BrainApi, IntentInput, LessonEvidence, ProposalRow, LessonPatch, NewLesson, ProfileInput, RecallInput, TurnHit, TurnSearch } from '../brain/service.js';
 import type { IntentPack } from '../brain/intent.js';
 import type { Digest } from '../brain/digest.js';
 import type { Decision, Profile, ReportRow } from '../brain/gating.js';
@@ -61,6 +61,9 @@ export function httpBrain(baseUrl = process.env.WATCHTOWER_URL ?? DEFAULT_WATCHT
       call<{ categories: Array<{ category: string; turns: number; sessions: number; last_at: string }> }>('GET', `/api/turns/stats${qs({ project, days })}`).then((r) => r.categories),
     relabelTurn: (id, category) => call<{ id: string; category: string }>('PATCH', `/api/turns/${encodeURIComponent(id)}`, { category }),
     forgetSession: (key: string) => call<Record<string, unknown>>('DELETE', `/api/sessions/${encodeURIComponent(key)}`),
+    proposeConsolidation: (project: string | null) => call<{ proposals: ProposalRow[] }>('POST', '/api/consolidate', { project }).then((r) => r.proposals),
+    proposals: (status: string) => call<{ proposals: ProposalRow[] }>('GET', `/api/proposals${qs({ status })}`).then((r) => r.proposals),
+    decideProposal: (id: string, decision: 'apply' | 'reject') => call<{ id: string; status: string; kept?: string }>('POST', `/api/proposals/${encodeURIComponent(id)}/${decision}`, {}),
     intent: (i: IntentInput) => call<{ pack: IntentPack; markdown: string }>('POST', '/api/intent', i),
     evidence: (id: string) => call<LessonEvidence>('GET', `/api/lessons/${encodeURIComponent(id)}/evidence`),
     markStale: (ids: string[], reason: string) => call<{ marked: number }>('POST', '/api/lessons/stale', { ids, reason }),
