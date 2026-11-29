@@ -11,7 +11,7 @@ import { queryWatchtower, rpcWatchtower } from '../lib/db.js';
 import { logger } from '../lib/logger.js';
 import { redactSecrets } from '../lib/redact.js';
 import { getEmbedder, toPgVector } from '../providers/embed.js';
-import { renderBrief, renderBriefDetailed, type RecalledLesson, type RecalledSession } from './brief.js';
+import { renderBrief, renderBriefDetailed, type LastSession, type RecalledLesson, type RecalledSession } from './brief.js';
 import { briefBudget, decide, planGate, LESSON_CLASSES, type Decision, type InjectionRecord, type Profile, type ReportRow } from './gating.js';
 import type { LessonCandidate } from './extract.js';
 import { fingerprintText } from './fingerprint.js';
@@ -219,7 +219,8 @@ export const brain: BrainApi = {
       // the prompt, so most prompts inject nothing.
       lessons = lessons.filter((l) => sharedTerms(input.query ?? '', [l.title, l.error_type, l.attempted, l.resolution].join(' ')) >= 2);
     }
-    const opts = { project: res.project, reason, knownRuleIds: input.known_rule_ids };
+    const lastSession = (reason === 'startup' || reason === 'clear') && res.project !== null ? await loadLastSession(res.project, input.session_key ?? null).catch(() => null) : null;
+    const opts = { project: res.project, reason, knownRuleIds: input.known_rule_ids, lastSession };
     if ((input.model === undefined || input.model === null) && input.session_key !== undefined && input.session_key !== null) {
       // Hooks that do not know the model (per-prompt recall) get the one the session started with.
       const { data } = await queryWatchtower('coding_sessions').select('model, source').eq('session_key', input.session_key).maybeSingle();
@@ -427,6 +428,31 @@ async function loadProfiles(fresh = false): Promise<Profile[]> {
   if (error !== null) throw new Error(`load profiles failed: ${error.message}`);
   profileCache = { at: Date.now(), rows: (data ?? []) as Profile[] };
   return profileCache.rows;
+}
+
+/** The previous session on a project, compressed to what a new session needs. */
+async function loadLastSession(project: string, excludeKey: string | null): Promise<LastSession | null> {
+  let q = queryWatchtower('coding_sessions')
+    .select('id, session_key, source, files_touched, session_started_at, created_at, message_count')
+    .eq('project_slug', project)
+    .gt('message_count', 0)
+    .order('created_at', { ascending: false })
+    .limit(1);
+  if (excludeKey !== null) q = q.neq('session_key', excludeKey);
+  const { data } = await q;
+  const s = ((data ?? []) as Array<{ id: string; session_key: string; source: string; files_touched: string[] | null; session_started_at: string | null; created_at: string }>)[0];
+  if (s === undefined) return null;
+  const [goalRes, sightRes] = await Promise.all([
+    queryWatchtower('turns').select('text, category').eq('session_id', s.id).eq('role', 'user').neq('category', 'other').order('ordinal', { ascending: true }).limit(1),
+    queryWatchtower('lesson_sightings').select('status, lessons(title, kind)').eq('session_id', s.id),
+  ]);
+  const goal = ((goalRes.data ?? []) as Array<{ text: string }>)[0]?.text ?? null;
+  const sightings = ((sightRes.data ?? []) as unknown as Array<{ status: string; lessons: { title: string; kind: string } | null }>).filter((x) => x.lessons?.kind === 'error');
+  const files = normalizeFiles(s.files_touched ?? []);
+  const solved = sightings.filter((x) => x.status === 'resolved').map((x) => x.lessons?.title ?? '');
+  const open = sightings.filter((x) => x.status !== 'resolved').map((x) => x.lessons?.title ?? '');
+  if (goal === null && files.length === 0 && solved.length === 0 && open.length === 0) return null;
+  return { session_key: s.session_key, source: s.source, when: s.session_started_at ?? s.created_at, goal: goal === null ? null : stripInvisible(goal), files, solved, open };
 }
 
 /** Append to the injection log. Ids and counts only, never lesson text. */

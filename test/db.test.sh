@@ -47,6 +47,7 @@ printf '%s' "$BRIEF" | grep -q "Never edit playwright.config.ts" || fail "brief 
 [ "${#BRIEF}" -lt 10000 ] || fail "brief over 10k"
 START=$(post /webhooks/session-start "$(jq -n -c --arg p "$P" '{session_key: ("claude:" + $p + "-4"), project_slug: $p, started_at: "2026-11-29T10:00:00Z", recall: true}')")
 printf '%s' "$START" | jq -e '.brief | test("came back after an earlier fix")' >/dev/null || fail "session-start brief"
+printf '%s' "$START" | jq -e '.brief | test("### Last session on this project\n- codex, [^\n]*: login test flakes again"; "")' >/dev/null || fail "last-session digest: $(printf '%s' "$START" | jq -r .brief)"
 pass "brief via /api/brief and via the SessionStart webhook"
 
 Q=$(get "/api/recall?project=$P&q=waitForSelector%20auth%20spec")

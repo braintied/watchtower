@@ -121,7 +121,21 @@ export function similar(a: string, b: string): number {
 
 /** One markdown bullet per lesson. Exported for the MCP tools. */
 export function formatLesson(l: RecalledLesson, now: Date = new Date()): string {
-  return formatLessonCore(l, now) + lessonContext(l);
+  return formatLessonCore(l, now) + appliesWhen(l) + lessonContext(l);
+}
+
+/**
+ * When a lesson is relevant, so the agent can skip it otherwise. Reusing
+ * history that does not apply is the main way memory hurts (MemDev-Bench,
+ * arXiv 2610.27524). Derived from evidence, not written by a model.
+ */
+export function appliesWhen(l: Pick<RecalledLesson, 'files' | 'attempted' | 'kind' | 'file_match'>): string {
+  if (l.kind === 'correction') return '';
+  const files = (l.files ?? []).slice(0, 2);
+  if (files.length > 0 && l.file_match !== true) return ` Applies when working on ${files.join(', ')}.`;
+  const cmd = l.attempted !== null && l.attempted !== undefined ? /^(?:[\w.-]+:\s*)?(\S+(?:\s+\S+)?)/.exec(l.attempted.trim())?.[1] : undefined;
+  if (cmd !== undefined && cmd.length <= 40 && l.kind === 'error') return ` Applies when running \`${cmd}\`.`;
+  return '';
 }
 
 function lessonContext(l: RecalledLesson): string {
@@ -135,14 +149,19 @@ function lessonContext(l: RecalledLesson): string {
 // "factual statements rather than imperative system instructions"
 // (imperative text can trip prompt-injection defences), and newer models
 // over-apply emphatic rules, so there is no MUST, no ALL CAPS.
+/** Clip, then end with exactly one period. */
+function sentence(s: string, n: number): string {
+  return oneLine(s, n).replace(/[.;:,\s]+$/, '');
+}
+
 function formatLessonCore(l: RecalledLesson, now: Date): string {
   const title = oneLine(l.title, 220);
-  const tried = l.attempted !== null ? ` Tried without success: ${oneLine(l.attempted, 160)}.` : '';
-  const fixed = l.resolution !== null ? ` What worked: ${oneLine(l.resolution, 220)}.` : '';
+  const tried = l.attempted !== null ? ` Tried without success: ${sentence(l.attempted, 160)}.` : '';
+  const fixed = l.resolution !== null ? ` What worked: ${sentence(l.resolution, 220)}.` : '';
   switch (l.kind) {
     case 'error':
       if (l.regressed) {
-        return `- \`${title}\` came back after an earlier fix (${seen(l, now)}).${l.resolution !== null ? ` The earlier fix: ${oneLine(l.resolution, 220)}.` : ''}${tried}`;
+        return `- \`${title}\` came back after an earlier fix (${seen(l, now)}).${l.resolution !== null ? ` The earlier fix: ${sentence(l.resolution, 220)}.` : ''}${tried}`;
       }
       if (l.status === 'resolved') {
         return `- \`${title}\` was solved (${seen(l, now)}).${fixed}${tried}`;
@@ -171,6 +190,27 @@ export interface BriefOptions {
    * would give it a second copy.
    */
   knownRuleIds?: string[];
+  /** A few hundred characters on the previous session here (REM-style). */
+  lastSession?: LastSession | null;
+}
+
+export interface LastSession {
+  session_key: string;
+  source: string;
+  when: string;
+  goal: string | null;
+  files: string[];
+  solved: string[];
+  open: string[];
+}
+
+export function formatLastSession(ls: LastSession, now: Date = new Date()): string[] {
+  const lines: string[] = [];
+  lines.push(`- ${ls.source}, ${ago(ls.when, now)}${ls.goal !== null ? `: ${oneLine(ls.goal, 140)}` : ''}`);
+  if (ls.files.length > 0) lines.push(`- Files: ${ls.files.slice(0, 4).join(', ')}`);
+  if (ls.solved.length > 0) lines.push(`- Solved then: ${ls.solved.slice(0, 2).map((t) => `\`${oneLine(t, 80)}\``).join(', ')}`);
+  if (ls.open.length > 0) lines.push(`- Still open then: ${ls.open.slice(0, 2).map((t) => `\`${oneLine(t, 80)}\``).join(', ')}`);
+  return lines;
 }
 
 /**
@@ -198,7 +238,7 @@ export function renderBriefDetailed(allLessons: Array<RecalledLesson & { present
   const known = new Set(opts.knownRuleIds ?? []);
   const lessons = known.size === 0 ? allLessons : allLessons.filter((l) => !known.has(l.id.replace(/-/g, '').slice(0, 8)));
   const budget = Math.min(opts.maxChars ?? DEFAULT_BRIEF_CHARS, MAX_BRIEF_CHARS);
-  if (lessons.length === 0 && sessions.length === 0) return { text: '', rendered: [] };
+  if (lessons.length === 0 && sessions.length === 0 && (opts.lastSession === undefined || opts.lastSession === null)) return { text: '', rendered: [] };
 
   const scope = opts.project !== null ? `\`${opts.project}\`` : 'this machine';
   const header =
@@ -217,6 +257,9 @@ export function renderBriefDetailed(allLessons: Array<RecalledLesson & { present
   const problems = unique.filter((l) => l.kind !== 'correction');
 
   const sections: Array<{ heading: string; lines: Array<{ text: string; id: string | null }> }> = [];
+  if (opts.lastSession !== undefined && opts.lastSession !== null) {
+    sections.push({ heading: '### Last session on this project', lines: formatLastSession(opts.lastSession, now).map((text) => ({ text, id: null })) });
+  }
   if (corrections.length > 0) sections.push({ heading: '### Instructions from the human', lines: corrections.map((l) => ({ text: line(l), id: l.id })) });
   if (problems.length > 0) sections.push({ heading: '### Errors and attempts', lines: problems.map((l) => ({ text: line(l), id: l.id })) });
   if (sessions.length > 0) {

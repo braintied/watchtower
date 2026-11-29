@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { renderBrief, ago, dedupeLessons, type RecalledLesson } from '../src/brain/brief.js';
+import { renderBrief, ago, dedupeLessons, formatLesson, type RecalledLesson } from '../src/brain/brief.js';
 import { toTsQuery } from '../src/brain/query.js';
 import { sharedTerms } from '../src/brain/service.js';
 import { capTranscript } from '../src/webhook/session.js';
@@ -86,4 +86,23 @@ test('capTranscript keeps the start and the end', () => {
   // Still parses into whole turns.
   assert.ok(parseRawContent(capped).every((t) => t.role === 'assistant'));
   assert.equal(capTranscript('short'), 'short');
+});
+
+test('lessons say when they apply; the last session is a few lines', async () => {
+  const { appliesWhen, formatLastSession } = await import('../src/brain/brief.js');
+  assert.equal(appliesWhen({ kind: 'error', files: ['lib/db.ts'], attempted: null }), ' Applies when working on lib/db.ts.');
+  assert.equal(appliesWhen({ kind: 'error', files: ['lib/db.ts'], attempted: null, file_match: true }), '', 'already flagged as being changed');
+  assert.equal(appliesWhen({ kind: 'error', files: [], attempted: 'Bash: npm run build --silent' }), ' Applies when running `npm run`.');
+  assert.equal(appliesWhen({ kind: 'correction', files: ['a.ts'], attempted: null }), '');
+  const lines = formatLastSession({ session_key: 'k', source: 'codex', when: '2026-11-28T12:00:00Z', goal: 'Fix the flaky login test', files: ['tests/auth.spec.ts'], solved: ['TimeoutError'], open: ['FAIL e2e'] }, new Date('2026-11-29T12:00:00Z'));
+  assert.deepEqual(lines, ['- codex, 24h ago: Fix the flaky login test', '- Files: tests/auth.spec.ts', '- Solved then: `TimeoutError`', '- Still open then: `FAIL e2e`']);
+  assert.ok(lines.join('\n').length < 400);
+  const md = renderBrief([], [], { project: 'r', lastSession: { session_key: 'k', source: 'codex', when: '2026-11-28T12:00:00Z', goal: 'x goal', files: [], solved: [], open: [] } });
+  assert.match(md, /### Last session on this project\n- codex, .*: x goal/);
+});
+
+test('no doubled punctuation when a fix already ends a sentence', () => {
+  const line = formatLesson(lesson({ status: 'resolved', resolution: 'I mocked /api/flags.', attempted: 'npm test;' }));
+  assert.doesNotMatch(line, /\.\.|;\./);
+  assert.match(line, /What worked: I mocked \/api\/flags\. Tried without success: npm test\./);
 });
