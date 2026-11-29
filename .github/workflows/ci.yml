@@ -73,6 +73,10 @@ jobs:
           WATCHTOWER_OAUTH_SECRET: ci-oauth-owner-secret-1
           DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:54322/postgres
         run: bash test/db.test.sh
+      - name: Python memory-tool package against the live server
+        run: |
+          python3 -m pip install --quiet ./python
+          WATCHTOWER_URL=http://localhost:5003 python3 -m unittest discover -s python/tests -v
       - name: Logs on failure
         if: failure()
         run: docker compose logs --no-color; cat /tmp/wt5004.log /tmp/wt5005.log || true

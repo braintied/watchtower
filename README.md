@@ -474,6 +474,28 @@ const memory = betaMemoryTool(watchtowerMemory(httpBrain(), { project: 'my-repo'
 
 Paths outside `/memories` (including URL-encoded `..`) are refused, generated files are read-only, and writes from a browser origin are refused like every other write. Notes stay notes: they never become lessons or rules on their own, because self-written memory is what hurt in the benchmarks. Any other agent can use the same store through `POST /api/memory` (`{project, model, command: {...}}`), which returns `{text, is_error}`.
 
+## Managed Agents memory stores
+
+[Claude Managed Agents](https://platform.claude.com/docs/en/managed-agents/memory) mount memory stores into hosted sessions. `watchtower store` syncs with one in both directions. It is **optional and the only Watchtower feature that needs an Anthropic API key** (`ANTHROPIC_API_KEY`). Capture and the brain still need none.
+
+```bash
+watchtower store create --name watchtower            # prints memstore_…; attach it to sessions as read_only
+watchtower store publish --store memstore_… --project my-repo [--model M] [--dry-run]
+watchtower store ingest  --store memstore_… --project my-repo [--dry-run]
+```
+
+- **publish** writes `/watchtower/<project>/BRIEF.md` and one file per lesson under `/watchtower/<project>/lessons/`.
+  - Every update and delete is conditional on the content hash Watchtower last saw.
+  - A file someone edited in the store is reported and left alone, unless you pass `--force`.
+  - It never touches paths outside `/watchtower/`.
+- **ingest** reads what agents (or a dream) wrote anywhere else in a store and records it as candidate lessons.
+  - Each memory is ingested once per version.
+  - It takes the same path as Claude Code's auto memory: redaction and the injection check, origin `native`, and no rules file without your approval.
+  - Notes typed `user` (about you) are skipped.
+- **Why the directions are kept apart:** Anthropic's docs warn that prompt injection can write into a `read_write` store. So the store you attach for lessons should be `read_only`, and what agents write comes back only as candidates.
+
+For the Python SDK, `pip install ./python` gives `watchtower_memory.WatchtowerMemoryTool`, the memory-tool backend above as a `BetaAbstractMemoryTool`.
+
 ## Handoffs: work left between agents
 
 Agents now run as many short sessions and subagents. The seam between them is where work gets lost: a shared notes file gets overwritten, and the next agent starts cold. A **handoff** is one record per piece of unfinished work. It holds what was done, the next steps, open questions, files, related lessons, and who left it (agent, model, session).

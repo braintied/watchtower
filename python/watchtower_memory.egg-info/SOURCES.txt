@@ -1,0 +1,9 @@
+README.md
+pyproject.toml
+tests/test_memory.py
+watchtower_memory/__init__.py
+watchtower_memory.egg-info/PKG-INFO
+watchtower_memory.egg-info/SOURCES.txt
+watchtower_memory.egg-info/dependency_links.txt
+watchtower_memory.egg-info/requires.txt
+watchtower_memory.egg-info/top_level.txt

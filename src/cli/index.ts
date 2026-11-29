@@ -584,6 +584,40 @@ async function cmdHandoff(a: Args): Promise<void> {
   out(`h${shortId(h.id)} is now ${h.status}`);
 }
 
+async function cmdStore(a: Args): Promise<void> {
+  const sub = a._[1];
+  const { createStore, ingest, loadStoreState, publish, saveStoreState, sdkStoreClient } = await import('./store.js');
+  if (sub === 'create') {
+    const name = flag(a, 'name') ?? 'watchtower';
+    process.stdout.write(`${await createStore(name)}\n`);
+    process.stderr.write('Attach it to sessions with access "read_only", then run: watchtower store publish --store <id>\n');
+    return;
+  }
+  const storeId = flag(a, 'store') ?? process.env.WATCHTOWER_MEMORY_STORE;
+  if ((sub !== 'publish' && sub !== 'ingest') || storeId === undefined || !/^memstore_[A-Za-z0-9]+$/.test(storeId)) {
+    die('usage: watchtower store create [--name N] | publish --store memstore_… [--project A,B] [--model M] [--force] [--dry-run] | ingest --store memstore_… [--project P] [--dry-run]   (needs ANTHROPIC_API_KEY)');
+  }
+  const client = await sdkStoreClient(storeId);
+  const api = httpBrain(BASE, TOKEN);
+  const state = loadStoreState();
+  if (sub === 'publish') {
+    const projects = (flag(a, 'project')?.split(',').map((p) => p.trim()).filter((p) => p !== '') ?? [currentProject(a)].filter((p): p is string => p !== null));
+    if (projects.length === 0) die('no project: pass --project NAME');
+    const r = await publish(storeId, client, api, { projects, model: flag(a, 'model') ?? null, force: has(a, 'force'), dryRun: has(a, 'dry-run'), state });
+    if (!has(a, 'dry-run')) saveStoreState(state);
+    const p = r.plan;
+    process.stdout.write(`${has(a, 'dry-run') ? 'Would publish' : 'Published'}: ${p.create.length} created, ${p.update.length} updated, ${p.remove.length} removed, ${p.unchanged} unchanged.\n`);
+    for (const c of p.conflicts) process.stdout.write(`  kept ${c.path}: ${c.reason}${has(a, 'force') ? '' : ' (--force to overwrite)'}\n`);
+    for (const f of r.failed) process.stdout.write(`  failed ${f.path}: ${f.error}\n`);
+    if (r.failed.length > 0) process.exitCode = 1;
+    return;
+  }
+  const r = await ingest(storeId, client, api, { project: currentProject(a), dryRun: has(a, 'dry-run'), state });
+  if (!has(a, 'dry-run')) saveStoreState(state);
+  process.stdout.write(`${r.candidates} new or changed memories; ${has(a, 'dry-run') ? 'would record' : 'recorded'} ${has(a, 'dry-run') ? r.candidates : r.recorded} as candidate lessons; ${r.skipped} skipped.\n`);
+  for (const f of r.refused) process.stdout.write(`  refused ${f.path}: ${f.error}\n`);
+}
+
 async function cmdConnections(a: Args): Promise<void> {
   const revoke = flag(a, 'revoke');
   const url = revoke !== undefined ? `${BASE}/api/oauth/grants/${encodeURIComponent(revoke)}` : `${BASE}/api/oauth/grants`;
@@ -701,6 +735,7 @@ const HELP = `watchtower ${WATCHTOWER_VERSION}
   consolidate [--project NAME|all] [--apply ID|all] [--reject ID]   merge near-duplicate lessons (proposed, then applied by you)
   check [--project NAME] [--dir PATH] [--apply]   find lessons about files that no longer exist
   handoff [list|show ID|create|claim ID|release ID|done ID|cancel ID|note ID|log] [--project NAME] [--title T --summary S --next "a;b" --to AGENT] [--text T]   work left between agents
+  store create|publish|ingest --store memstore_… [--project P] [--force] [--dry-run]   sync with a Managed Agents memory store (needs ANTHROPIC_API_KEY)
   connections [--revoke GRANT_ID] [--all] [--json]   remote MCP clients you approved (claude.ai, Desktop, Claude Code)
   forget SESSION_KEY --yes
   install-shell [--shell zsh|bash]
@@ -752,6 +787,8 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
     case 'handoff':
     case 'handoffs':
       return cmdHandoff(a);
+    case 'store':
+      return cmdStore(a);
     case 'connections':
       return cmdConnections(a);
     case 'forget':
