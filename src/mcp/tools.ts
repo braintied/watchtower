@@ -12,6 +12,7 @@ import { z } from 'zod';
 import { formatLesson } from '../brain/brief.js';
 import type { BrainApi } from '../brain/service.js';
 import { LESSON_KINDS, LESSON_STATUSES } from '../brain/service.js';
+import { TURN_CATEGORIES } from '../brain/classify.js';
 import { WATCHTOWER_VERSION } from '../version.js';
 
 const INSTRUCTIONS = [
@@ -142,6 +143,40 @@ export function createWatchtowerMcpServer(api: BrainApi, opts: { defaultProject?
         const out: Record<string, unknown> = { ...rest };
         if (args.include_transcript === true && typeof raw_content === 'string') out.transcript = raw_content.slice(0, 40_000);
         return text(JSON.stringify(out, null, 2));
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'search_history',
+    {
+      title: 'Search what was said and done',
+      description:
+        'Search every captured turn across tools: what the human said (labelled personal, business, code, planning, idea, other) and what agents did (agent). ' +
+        'Use it to find an earlier idea, a plan, a decision the human explained, or what an agent ran. Filter by category, role, project, and time.',
+      inputSchema: z.object({
+        query: z.string().max(4000).optional().describe('Words to find.'),
+        category: z.enum(TURN_CATEGORIES).optional().describe('personal | business | code | planning | idea | agent | other'),
+        role: z.enum(['user', 'agent']).optional().describe('"user" for what the human said, "agent" for what agents did.'),
+        project: z.string().optional().describe('Repository name. Omit to search everything.'),
+        since: z.string().optional().describe('ISO date or time, e.g. 2026-11-01.'),
+        limit: z.number().int().min(1).max(100).optional().describe('Default 20.'),
+      }),
+      annotations: { readOnlyHint: true, openWorldHint: false },
+    },
+    async (args) => {
+      try {
+        const since = args.since !== undefined && !Number.isNaN(Date.parse(args.since)) ? new Date(args.since).toISOString() : null;
+        // History spans projects by default: an idea is rarely filed under a repo.
+        const hits = await api.searchTurns({ query: args.query ?? null, category: args.category ?? null, role: args.role ?? null, project: args.project ?? null, since, limit: args.limit ?? 20 });
+        if (hits.length === 0) return text('Nothing matched.');
+        return text(
+          hits
+            .map((h) => `- [${h.category}] ${h.occurred_at.slice(0, 16).replace('T', ' ')} ${h.source}${h.project_slug !== null ? `/${h.project_slug}` : ''} (${h.role}${h.tool !== null ? `:${h.tool}` : ''}): ${h.text.replace(/\s+/g, ' ').slice(0, 400)} [session_key: ${h.session_key}]`)
+            .join('\n'),
+        );
       } catch (err) {
         return errorResult(err);
       }

@@ -13,6 +13,14 @@ export const CODING_SESSION_SOURCES = [
   'opencode',
   'grok',
   'kulti_meet',
+  // Chat exports, imported with `watchtower import`.
+  'claude_ai',
+  'chatgpt',
+  'deepseek',
+  // Shell integration (any terminal: Ghostty, iTerm, Terminal, kitty, …).
+  'terminal',
+  // Anything else, through the generic importer.
+  'import',
 ] as const;
 
 export type CodingSessionSource = (typeof CODING_SESSION_SOURCES)[number];

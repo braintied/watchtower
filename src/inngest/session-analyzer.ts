@@ -26,6 +26,7 @@ import { logger } from '../lib/logger.js';
 import { redactSecrets } from '../lib/redact.js';
 import { getEmbedder, toPgVector, type EmbedProvider } from '../providers/embed.js';
 import { getLlm } from '../providers/llm.js';
+import { TURN_CATEGORIES } from '../brain/classify.js';
 
 interface SessionRow {
   id: string;
@@ -95,6 +96,25 @@ export const AnalysisSchema = z.object({
     .max(5)
     .describe('Lessons the candidates missed; empty if none'),
 });
+
+export const TurnLabelsSchema = z.object({
+  labels: z.array(
+    z.object({
+      id: z.string(),
+      category: z.enum(TURN_CATEGORIES).describe('the main subject'),
+      categories: z.array(z.enum(TURN_CATEGORIES)).max(3).describe('every subject that clearly applies, including the main one'),
+    }),
+  ),
+});
+
+const TURN_PROMPT = `Label each message a person sent to an AI assistant by subject:
+personal (their life outside work: family, health, feelings, leisure),
+business (customers, money, the company, market, hiring, legal),
+code (the software: files, errors, tests, builds, APIs, tools),
+planning (what to do and when: steps, priorities, deadlines),
+idea (what could be: proposals, "what if", things to explore),
+other (acknowledgements, too short to tell).
+Never use "agent" (that is for the assistant's own actions). Return one label per id.`;
 
 const SYSTEM_PROMPT = `You analyze transcripts of AI coding-agent sessions for Watchtower, a memory that stops future sessions repeating failed approaches.
 
@@ -257,6 +277,34 @@ export function createSessionAnalyzer(client: Inngest) {
         return n;
       });
 
+      const relabelled = await step.run('label-turns', async () => {
+        if (llm === null) return 0;
+        // Only what the rules were unsure of; a human's label is never touched.
+        const { data, error } = await queryWatchtower('turns')
+          .select('id, text')
+          .eq('session_id', session.id)
+          .eq('role', 'user')
+          .eq('classified_by', 'rules')
+          .lt('confidence', 0.6)
+          .order('ordinal', { ascending: true })
+          .limit(60);
+        if (error !== null || data === null || data.length === 0) return 0;
+        const rows = data as Array<{ id: string; text: string }>;
+        const result = await llm.json(TURN_PROMPT, JSON.stringify(rows.map((r) => ({ id: r.id, text: r.text.slice(0, 800) }))), TurnLabelsSchema, 2048);
+        const ids = new Set(rows.map((r) => r.id));
+        let n = 0;
+        for (const l of result.labels) {
+          if (!ids.has(l.id) || l.category === 'agent') continue;
+          const categories = Array.from(new Set([l.category, ...l.categories.filter((c) => c !== 'agent')]));
+          const { error: upErr } = await queryWatchtower('turns')
+            .update({ category: l.category, categories, confidence: 0.85, classified_by: 'analyzer' })
+            .eq('id', l.id)
+            .eq('classified_by', 'rules');
+          if (upErr === null) n++;
+        }
+        return n;
+      });
+
       const embeddedLessons = await step.run('embed-lessons', async () => (embedder === null ? 0 : embedLessons(embedder, project)));
 
       await step.run('update-session', async () => {
@@ -280,8 +328,8 @@ export function createSessionAnalyzer(client: Inngest) {
         if (error !== null) throw new Error(`Failed to update session: ${error.message}`);
       });
 
-      logger.info({ sessionId, chunksCreated, lessonsWritten, embeddedLessons }, '[Watchtower/SessionAnalyzer] Session analyzed');
-      return { status: 'complete', session_id: sessionId, chunks_created: chunksCreated, lessons_written: lessonsWritten, lessons_embedded: embeddedLessons };
+      logger.info({ sessionId, chunksCreated, lessonsWritten, embeddedLessons, relabelled }, '[Watchtower/SessionAnalyzer] Session analyzed');
+      return { status: 'complete', session_id: sessionId, chunks_created: chunksCreated, lessons_written: lessonsWritten, lessons_embedded: embeddedLessons, turns_relabelled: relabelled };
     },
   );
 }

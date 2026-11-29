@@ -32,6 +32,7 @@
     "./package.json": "./package.json"
   },
   "bin": {
+    "watchtower": "./dist/cli.mjs",
     "watchtower-mcp": "./dist/mcp/stdio.mjs"
   },
   "files": [
@@ -53,7 +54,8 @@
     "verify": "npm run typecheck && npm test && npm run test:hooks && npm run build",
     "migrate": "bash scripts/migrate.sh",
     "install-hooks": "tsx scripts/install-hooks.ts",
-    "uninstall-hooks": "tsx scripts/uninstall-hooks.ts"
+    "uninstall-hooks": "tsx scripts/uninstall-hooks.ts",
+    "cli": "tsx src/cli/index.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.14.0",

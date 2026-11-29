@@ -5,6 +5,7 @@ export default defineConfig({
     index: 'src/index.ts',
     lib: 'src/lib.ts',
     'mcp/stdio': 'src/mcp/stdio.ts',
+    cli: 'src/cli/index.ts',
   },
   format: ['esm'],
   dts: { entry: ['src/lib.ts'] },

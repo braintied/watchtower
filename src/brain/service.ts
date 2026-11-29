@@ -15,6 +15,8 @@ import { renderBrief, type RecalledLesson, type RecalledSession } from './brief.
 import type { LessonCandidate } from './extract.js';
 import { fingerprintText } from './fingerprint.js';
 import { toTsQuery } from './query.js';
+import { TURN_CATEGORIES } from './classify.js';
+import { renderRules } from './rules.js';
 
 export const LESSON_KINDS = ['error', 'dead_end', 'fix', 'correction', 'insight'] as const;
 export const LESSON_STATUSES = ['open', 'resolved', 'dismissed', 'superseded'] as const;
@@ -51,6 +53,33 @@ export const LessonPatchSchema = z
   .refine((p) => Object.keys(p).length > 0, 'nothing to change');
 export type LessonPatch = z.infer<typeof LessonPatchSchema>;
 
+export const TurnSearchSchema = z.object({
+  query: z.string().max(4000).nullable().optional(),
+  category: z.enum(TURN_CATEGORIES).nullable().optional(),
+  project: z.string().max(200).nullable().optional(),
+  role: z.enum(['user', 'agent', 'assistant', 'tool', 'tool_error']).nullable().optional(),
+  since: z.string().datetime({ offset: true }).nullable().optional(),
+  limit: z.number().int().min(1).max(500).optional(),
+});
+export type TurnSearch = z.infer<typeof TurnSearchSchema>;
+
+export interface TurnHit {
+  id: string;
+  session_id: string;
+  session_key: string;
+  project_slug: string | null;
+  source: string;
+  role: string;
+  tool: string | null;
+  category: string;
+  categories: string[];
+  confidence: number;
+  classified_by: string;
+  text: string;
+  occurred_at: string;
+  rank: number;
+}
+
 export interface RecallResult {
   project: string | null;
   lessons: RecalledLesson[];
@@ -64,6 +93,11 @@ export interface BrainApi {
   updateLesson(id: string, patch: LessonPatch): Promise<{ id: string; status: string }>;
   getSession(key: string): Promise<Record<string, unknown> | null>;
   stats(project: string | null): Promise<Record<string, unknown>>;
+  searchTurns(input: TurnSearch): Promise<TurnHit[]>;
+  turnStats(project: string | null, days: number): Promise<Array<{ category: string; turns: number; sessions: number; last_at: string }>>;
+  relabelTurn(id: string, category: (typeof TURN_CATEGORIES)[number]): Promise<{ id: string; category: string }>;
+  forgetSession(key: string): Promise<Record<string, unknown>>;
+  rules(project: string | null, target: 'markdown' | 'cursor'): Promise<string>;
 }
 
 async function embedQuery(text: string | null | undefined): Promise<{ vector: string; model: string } | null> {
@@ -250,7 +284,51 @@ export const brain: BrainApi = {
     const { data, error } = await rpcWatchtower('brain_stats', { p_project_slug: project });
     if (error !== null) throw new Error(`brain_stats failed: ${error.message}`);
     const first = Array.isArray(data) ? (data[0] as Record<string, unknown> | undefined) : undefined;
-    return { project, ...(first ?? {}) };
+    const turns = await this.turnStats(project, 30).catch(() => []);
+    return { project, ...(first ?? {}), turns_last_30_days: Object.fromEntries(turns.map((t) => [t.category, Number(t.turns)])) };
+  },
+
+  async searchTurns(input) {
+    const { data, error } = await rpcWatchtower('search_turns', {
+      p_tsquery: toTsQuery(input.query, 32),
+      p_category: input.category ?? null,
+      p_project_slug: input.project ?? null,
+      p_role: input.role ?? null,
+      p_since: input.since ?? null,
+      p_limit: input.limit ?? 50,
+    });
+    if (error !== null) throw new Error(`search_turns failed: ${error.message}`);
+    return (data ?? []) as TurnHit[];
+  },
+
+  async turnStats(project, days) {
+    const { data, error } = await rpcWatchtower('turn_stats', { p_project_slug: project, p_days: days });
+    if (error !== null) throw new Error(`turn_stats failed: ${error.message}`);
+    return (data ?? []) as Array<{ category: string; turns: number; sessions: number; last_at: string }>;
+  },
+
+  async relabelTurn(id, category) {
+    const { data, error } = await queryWatchtower('turns')
+      .update({ category, categories: [category], confidence: 1, classified_by: 'human' })
+      .eq('id', id)
+      .select('id, category')
+      .maybeSingle();
+    if (error !== null) throw new Error(`relabel failed: ${error.message}`);
+    if (data === null) throw new NotFoundError(`no turn ${id}`);
+    return data as { id: string; category: string };
+  },
+
+  async forgetSession(key) {
+    const { data, error } = await rpcWatchtower('forget_session', { p_session_key: key });
+    if (error !== null) throw new Error(`forget_session failed: ${error.message}`);
+    const res = (data ?? { found: false }) as Record<string, unknown>;
+    if (res.found !== true) throw new NotFoundError(`no session ${key}`);
+    return res;
+  },
+
+  async rules(project, target) {
+    const res = await this.recall({ project, limit: 50, include_sessions: false });
+    return renderRules(res.lessons, { project, target });
   },
 };
 

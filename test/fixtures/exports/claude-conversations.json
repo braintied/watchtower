@@ -1,0 +1,7 @@
+[{"uuid":"c1a2","name":"Pricing brainstorm","created_at":"2026-11-01T09:00:00Z","updated_at":"2026-11-01T09:30:00Z",
+  "chat_messages":[
+    {"uuid":"m1","sender":"human","created_at":"2026-11-01T09:00:00Z","text":"What if we priced Watchtower per seat for teams?","content":[{"type":"text","text":"What if we priced Watchtower per seat for teams?"}]},
+    {"uuid":"m2","sender":"assistant","created_at":"2026-11-01T09:00:10Z","text":"Per-seat pricing works when...","content":[{"type":"text","text":"Per-seat pricing works when..."}]},
+    {"uuid":"m3","sender":"human","created_at":"2026-11-01T09:05:00Z","text":"","content":[{"type":"text","text":"Let's plan the launch for next week, first the landing page."}]}
+  ]},
+ {"uuid":"empty","name":"Nothing","chat_messages":[]}]

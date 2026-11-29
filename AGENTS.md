@@ -173,6 +173,22 @@ A POST with `source=grok` (or `codex`, `cursor`, `opencode`,
 | OpenCode | `~/.local/share/opencode/opencode.db` |
 | Grok CLI | `~/.grok/sessions/` |
 
+### 5b. Other tools, terminal, chat exports (if they want them)
+
+```bash
+npm run build && npm link          # puts `watchtower` on PATH
+watchtower sync --dry-run          # what Codex/Cursor/OpenCode/Grok sessions it would post
+watchtower sync
+watchtower install-shell           # terminal capture; ask first, it records commands
+watchtower import ~/Downloads/conversations.json --dry-run   # claude.ai / ChatGPT / DeepSeek export
+watchtower doctor
+```
+
+Ask before `install-shell` and before importing personal chat
+exports: both record what the human typed. Tell them the switches:
+`WATCHTOWER_TERMINAL=0`, `WATCHTOWER_TURNS_EXCLUDE=personal`,
+`WATCHTOWER_RETENTION_DAYS`, and `watchtower forget`.
+
 ### 6. Prove a row
 
 Stop a real session in any captured tool, then:
@@ -225,6 +241,10 @@ They do not need Fly if localhost is enough.
 | `src/mcp/` | MCP tools; stdio entry talks HTTP, never to the database |
 | `src/providers/` | optional analyzer providers; `none` is the default |
 | `src/api/auth.ts` | bearer token, browser-origin refusal |
+| `src/brain/classify.ts` | turn labels; deterministic |
+| `src/cli/` | `watchtower` CLI; `sync` is the adapter runner |
+| `src/importers.ts` | chat exports |
+| `hooks/shell/` | terminal capture; never records output |
 | `src/lib/db.ts` | throws without a REST URL (`WATCHTOWER_REST_URL` or `SUPABASE_URL`) and `SUPABASE_SERVICE_KEY` |
 | `hooks/lib/session-key.sh` | `source:<uuid>`, process walk, no event whitelist |
 | `hooks/lib/session-key.test.sh` | must-fire / must-not-fire for the walker |
@@ -316,6 +336,9 @@ provider-agnostic (`src/providers/`).
 | Brief over 10,000 chars | Claude Code shows a file path, not the brief | keep the server-side budget |
 | Accept browser-origin writes | a web page plants a lesson in agent context | keep `rejectCrossOrigin` |
 | Expose `:5003` without a token | anyone reads recalled transcripts | `WATCHTOWER_API_TOKEN` |
+| Install terminal capture or import chats without asking | their typing recorded without consent | ask; name the off switches |
+| Treat project-less lessons as global | a stray terminal failure in every brief | only `agent` / `human` origin lessons are global |
+| Give agents a delete tool | an agent forgets the human's history | forgetting is CLI/API only |
 | Narrow `source` enum | 400 on a listed vendor | `z.enum(CODING_SESSION_SOURCES)` must stay |
 | Default `cwd_is_repo` to false | attribution gap shrinks on paper | omit ≠ false |
 | `readFileSync` a Codex rollout | silent drop of the largest sessions | stream |

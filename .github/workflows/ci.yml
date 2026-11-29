@@ -29,7 +29,9 @@ jobs:
         run: npm run test:hooks
       - name: shellcheck
         working-directory: hooks
-        run: shellcheck -x -S warning -e SC2034 *.sh lib/*.sh ../scripts/migrate.sh ../test/*.sh
+        run: shellcheck -x -S warning -e SC2034 *.sh lib/*.sh shell/watchtower.bash ../scripts/migrate.sh ../test/*.sh
+      - name: zsh integration parses
+        run: sudo apt-get install -y -qq zsh >/dev/null && zsh -n hooks/shell/watchtower.zsh
       - run: npm run build
 
   integration:
@@ -37,11 +39,17 @@ jobs:
     needs: check
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Build the CLI (exercised by the integration test)
+        run: npm ci && npm run build
       - name: Start the stack
         run: docker compose up --build -d --wait --wait-timeout 180 db rest watchtower
       - name: Migrations are idempotent
         run: docker compose run --rm migrate | tee /dev/stderr | grep -q "0 applied"
-      - name: Ingest, recall, brief, MCP
+      - name: Ingest, recall, brief, turns, MCP, CLI, board
         run: bash test/db.test.sh
       - name: Logs on failure
         if: failure()

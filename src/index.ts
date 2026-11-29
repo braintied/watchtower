@@ -15,6 +15,7 @@ import { createMcpHandler } from '@modelcontextprotocol/server';
 import { inngest } from './inngest/client.js';
 import { createSessionScanner } from './inngest/session-scanner.js';
 import { createSessionAnalyzer } from './inngest/session-analyzer.js';
+import { createRetention } from './inngest/retention.js';
 import { handleSessionWebhook } from './webhook/session.js';
 import { handleSessionStartWebhook } from './webhook/session-start.js';
 import { brainRoutes } from './api/routes.js';
@@ -26,6 +27,7 @@ import { logger } from './lib/logger.js';
 import { getEmbedder } from './providers/embed.js';
 import { getLlm } from './providers/llm.js';
 import { WATCHTOWER_VERSION } from './version.js';
+import { BOARD_CSP, BOARD_CSS, BOARD_HTML, BOARD_JS } from './board/assets.js';
 
 assertDbConfigured();
 
@@ -40,7 +42,7 @@ app.use('/webhooks/*', sameOrigin);
 app.use('/api/*', sameOrigin);
 app.use('/mcp', sameOrigin);
 
-const allFunctions = [createSessionScanner(inngest), createSessionAnalyzer(inngest)];
+const allFunctions = [createSessionScanner(inngest), createSessionAnalyzer(inngest), createRetention(inngest)];
 
 app.get('/health', async (c) => {
   if (c.req.query('deep') === '1') {
@@ -61,18 +63,23 @@ app.use('/webhooks/*', auth, limit);
 app.post('/webhooks/session', handleSessionWebhook);
 app.post('/webhooks/session-start', handleSessionStartWebhook);
 
-app.use('/api/recall', auth);
-app.use('/api/brief', auth);
-app.use('/api/lessons', auth);
-app.use('/api/lessons/*', auth);
-app.use('/api/sessions/*', auth);
-app.use('/api/stats', auth);
+// Every /api route needs the token, except Inngest's (it signs its own).
+// Guarding the prefix, not a list, means a new route cannot ship open.
+app.use('/api/*', async (c, next) => (c.req.path.startsWith('/api/inngest') ? next() : auth(c, next)));
 app.route('/api', brainRoutes());
 
 // MCP over Streamable HTTP, stateless: one server instance per request.
 const mcp = createMcpHandler(() => createWatchtowerMcpServer(brain));
 app.use('/mcp', auth);
 app.all('/mcp', (c) => mcp.fetch(c.req.raw));
+
+// The board. Static assets carry no data; the page reads the API with the
+// token you type, so serving it needs no auth.
+const boardHeaders = { 'Content-Security-Policy': BOARD_CSP, 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'Cache-Control': 'no-cache' };
+app.get('/board', (c) => c.html(BOARD_HTML, 200, boardHeaders));
+app.get('/board/app.js', (c) => c.body(BOARD_JS, 200, { ...boardHeaders, 'Content-Type': 'text/javascript; charset=utf-8' }));
+app.get('/board/app.css', (c) => c.body(BOARD_CSS, 200, { ...boardHeaders, 'Content-Type': 'text/css; charset=utf-8' }));
+app.get('/', (c) => c.redirect('/board'));
 
 const port = parseInt(process.env.PORT !== undefined && process.env.PORT !== '' ? process.env.PORT : '5003', 10);
 

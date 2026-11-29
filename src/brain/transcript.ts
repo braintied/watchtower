@@ -17,6 +17,8 @@ export interface Turn {
   role: 'user' | 'assistant' | 'tool' | 'tool_error' | 'other';
   tool: string | null;
   text: string;
+  /** ISO time, when the producer sent one (messages[] does; raw_content does not). */
+  timestamp?: string;
 }
 
 const RE_ROLE_LINE = /^\[(user|assistant|human|system|tool(?:_error|_result)?(?::[\w.\-/]+)?)\]\s?(.*)$/;
@@ -52,6 +54,7 @@ export interface MessageLike {
   role: string;
   content: string;
   tool_name?: string;
+  timestamp?: string;
 }
 
 /** Turn adapter `messages[]` into turns. */
@@ -63,7 +66,7 @@ export function turnsFromMessages(messages: MessageLike[]): Turn[] {
     else if (r === 'assistant' || r === 'model') role = 'assistant';
     else if (r === 'tool_error' || r === 'error') role = 'tool_error';
     else if (r === 'tool') role = 'tool';
-    return { index, role, tool: m.tool_name ?? null, text: m.content };
+    return { index, role, tool: m.tool_name ?? null, text: m.content, timestamp: m.timestamp };
   });
 }
 

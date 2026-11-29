@@ -1,0 +1,8 @@
+[{"id":"g1","title":"Weekend","create_time":1763980000,"update_time":1763980600,"current_node":"n3",
+  "mapping":{
+    "root":{"id":"root","message":null,"parent":null,"children":["n1"]},
+    "n1":{"id":"n1","message":{"author":{"role":"system"},"content":{"content_type":"text","parts":["You are ChatGPT"]},"create_time":1763980000},"parent":"root","children":["n2"]},
+    "n2":{"id":"n2","message":{"author":{"role":"user"},"content":{"content_type":"text","parts":["I feel tired, my son was sick all night. Ideas for a calm weekend?"]},"create_time":1763980100},"parent":"n1","children":["n3","n2b"]},
+    "n2b":{"id":"n2b","message":{"author":{"role":"assistant"},"content":{"content_type":"text","parts":["(abandoned branch)"]},"create_time":1763980150},"parent":"n2","children":[]},
+    "n3":{"id":"n3","message":{"author":{"role":"assistant"},"content":{"content_type":"text","parts":["Here are a few calm ideas."]},"create_time":1763980200},"parent":"n2","children":[]}
+  }}]

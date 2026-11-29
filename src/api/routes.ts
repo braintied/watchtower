@@ -12,7 +12,8 @@
 
 import { Hono, type Context } from 'hono';
 import { z } from 'zod';
-import { brain, LessonPatchSchema, NewLessonSchema, NotFoundError } from '../brain/service.js';
+import { brain, LessonPatchSchema, NewLessonSchema, NotFoundError, TurnSearchSchema } from '../brain/service.js';
+import { TURN_CATEGORIES } from '../brain/classify.js';
 import { renderBrief } from '../brain/brief.js';
 import { logger } from '../lib/logger.js';
 
@@ -126,6 +127,61 @@ export function brainRoutes(): Hono {
     try {
       const row = await brain.getSession(decodeURIComponent(c.req.param('key')));
       return row === null ? c.json({ error: 'not found' }, 404) : c.json(row);
+    } catch (err) {
+      return fail(c, err);
+    }
+  });
+
+  api.get('/turns', async (c) => {
+    const since = param(c, 'since');
+    const parsed = TurnSearchSchema.safeParse({
+      query: param(c, 'q'),
+      category: param(c, 'category'),
+      project: param(c, 'project'),
+      role: param(c, 'role'),
+      since: since !== null && !Number.isNaN(Date.parse(since)) ? new Date(since).toISOString() : null,
+      limit: intParam(c, 'limit', 1, 500),
+    });
+    if (!parsed.success) return c.json({ error: 'Validation failed', issues: z.treeifyError(parsed.error) }, 400);
+    try {
+      return c.json({ turns: await brain.searchTurns(parsed.data) });
+    } catch (err) {
+      return fail(c, err);
+    }
+  });
+
+  api.get('/turns/stats', async (c) => {
+    try {
+      return c.json({ categories: await brain.turnStats(param(c, 'project'), intParam(c, 'days', 1, 3650) ?? 30) });
+    } catch (err) {
+      return fail(c, err);
+    }
+  });
+
+  api.patch('/turns/:id', async (c) => {
+    const id = c.req.param('id');
+    if (!z.uuid().safeParse(id).success) return c.json({ error: 'id must be a uuid' }, 400);
+    const parsed = z.object({ category: z.enum(TURN_CATEGORIES) }).safeParse(await readJson(c));
+    if (!parsed.success) return c.json({ error: 'Validation failed', issues: z.treeifyError(parsed.error) }, 400);
+    try {
+      return c.json(await brain.relabelTurn(id, parsed.data.category));
+    } catch (err) {
+      return fail(c, err);
+    }
+  });
+
+  api.delete('/sessions/:key', async (c) => {
+    try {
+      return c.json(await brain.forgetSession(decodeURIComponent(c.req.param('key'))));
+    } catch (err) {
+      return fail(c, err);
+    }
+  });
+
+  api.get('/rules', async (c) => {
+    try {
+      const target = param(c, 'target') === 'cursor' ? 'cursor' : 'markdown';
+      return c.text(await brain.rules(param(c, 'project'), target), 200, { 'Content-Type': 'text/markdown; charset=utf-8' });
     } catch (err) {
       return fail(c, err);
     }

@@ -14,5 +14,10 @@ export { parseRawContent, turnsFromMessages, type Turn } from './brain/transcrip
 export { extractLessons, type LessonCandidate, type LessonKind, type LessonStatus } from './brain/extract.js';
 export { renderBrief, formatLesson, type RecalledLesson, type RecalledSession } from './brain/brief.js';
 export { toTsQuery } from './brain/query.js';
+export { classifyTurn, TURN_CATEGORIES, type TurnCategory, type Classification } from './brain/classify.js';
+export { buildTurnRows, turnPolicy, type TurnRow } from './brain/turns.js';
+export { renderRules, mergeRulesBlock, promotable } from './brain/rules.js';
+export { parseExport, detectSource, toPayloads, type ImportSource, type ImportedConversation } from './importers.js';
+export { readSpool, spoolToPayloads, isRealFailure, type SpoolLine } from './cli/terminal.js';
 export { httpBrain } from './mcp/client.js';
 export { WATCHTOWER_VERSION } from './version.js';

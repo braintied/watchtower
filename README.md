@@ -22,10 +22,11 @@ ask for more through MCP. No model is needed for any of it.
 
 | | |
 |---|---|
-| **Captures** | Claude Code, Cursor, Codex, Grok CLI, OpenCode, Gemini CLI, and anything that can POST JSON |
+| **Captures** | Claude Code, Codex, Cursor, Grok CLI, OpenCode, Gemini CLI, your terminal (Ghostty or any other, via shell integration), chat exports from claude.ai, ChatGPT and DeepSeek, and anything that can POST JSON |
 | **Stores** | One row per session in `watchtower.coding_sessions`, in **your** Postgres |
 | **Remembers** | Errors (grouped by fingerprint across sessions and tools), dead ends, fixes, and human instructions in `watchtower.lessons` |
-| **Recalls** | A brief at every Claude Code session start, optional per-prompt recall, an HTTP API, and MCP tools for any agent |
+| **Records** | Every turn: what you said, labelled `personal`, `business`, `code`, `planning`, `idea` or `other`, and what agents did (`agent`), searchable across tools |
+| **Recalls** | A brief at every Claude Code session start, optional per-prompt recall, rules exported into `CLAUDE.md` / `AGENTS.md` / Cursor, an HTTP API, a board, a CLI, and MCP tools for any agent |
 | **Calls a model?** | No. Capture and the brain are deterministic. An optional analyzer can use Anthropic, any OpenAI-compatible endpoint, or Ollama |
 | **Runs on** | Your laptop (`docker compose up`) or any host you control |
 | **Strips** | 17 kinds of secret (API keys, tokens, JWTs, DSNs) before a row is written |
@@ -48,6 +49,10 @@ flowchart LR
 - [Quickstart: one row in five minutes](#quickstart-one-row-in-five-minutes)
 - [Wire your agents](#wire-your-agents)
 - [The brain: lessons and recall](#the-brain-lessons-and-recall)
+- [Turns: everything said, labelled](#turns-everything-said-labelled)
+- [The `watchtower` CLI](#the-watchtower-cli)
+- [The board](#the-board)
+- [Forgetting and retention](#forgetting-and-retention)
 - [Upgrading from 8.x](#upgrading-from-8x)
 - [Handing this to an AI agent](#handing-this-to-an-ai-agent)
 - [This is code. It is not our machines.](#this-is-code-it-is-not-our-machines)
@@ -131,12 +136,16 @@ Two ways a session gets in. Use whichever the tool supports.
 | Tool | How Watchtower sees it | Needs a model API key? |
 |------|------------------------|------------------------|
 | Claude Code | Stop hook (`hooks/session-ingest.sh`), brief at SessionStart (`hooks/session-track.sh`) | No |
-| Codex | `~/.codex/sessions/**/rollout-*.jsonl` | No |
-| Cursor | `~/.cursor/projects/` | No |
-| Grok CLI | `~/.grok/sessions/` | No |
-| OpenCode | `~/.local/share/opencode/opencode.db` | No |
+| Codex | `~/.codex/sessions/**/rollout-*.jsonl`, posted by `watchtower sync` (failed tool calls included) | No |
+| Cursor | `~/.cursor/projects/`, `watchtower sync` | No |
+| Grok CLI | `~/.grok/sessions/`, `watchtower sync` | No |
+| OpenCode | `~/.local/share/opencode/opencode.db`, `watchtower sync`. Covers any model OpenCode drives, DeepSeek included | No |
+| Your terminal | Shell integration for zsh and bash (`watchtower install-shell`). Works in Ghostty, iTerm2, Terminal.app, kitty, WezTerm, Alacritty, VS Code, tmux | No |
+| Claude (claude.ai, desktop app) | Settings → Privacy → Export data, then `watchtower import conversations.json` | No |
+| ChatGPT | Settings → Data controls → Export, then `watchtower import conversations.json` | No |
+| DeepSeek (web) | Its data export, then `watchtower import FILE --dry-run` to check, then without `--dry-run` | No |
 | Gemini CLI | POST with `"source": "gemini"` | No |
-| Anything else | POST a `SessionPayload` (`src/types.ts`) | No |
+| Anything else | POST a `SessionPayload` (`src/types.ts`), or `watchtower import` a JSON / JSONL of `{role, content}` | No |
 
 ### A hook: Claude Code
 
@@ -240,6 +249,30 @@ Adapters that can see failed tool calls should send them as messages
 with `role: "tool_error"` (and `tool_name`), and the failing input as
 `role: "tool"`. That is what the brain learns from.
 
+`watchtower sync` is the runner: it walks every installed tool's
+adapter and the terminal spool, posts only what changed since the
+last run (state in `~/.local/state/watchtower/sync.json`), and
+resolves each session's project from its git origin, as the hooks do.
+Run it from cron or launchd, or keep it running with
+`watchtower sync --watch 300`.
+
+### Your terminal
+
+```bash
+watchtower install-shell          # zsh or bash, detected from $SHELL
+```
+
+Every command you run is appended to a local spool
+(`~/.local/state/watchtower/terminal.jsonl`, mode 600) with its working
+directory, exit code and duration. **Output is never recorded.** A
+command starting with a space is skipped, and `WATCHTOWER_TERMINAL=0`
+turns capture off for a shell. Nothing leaves the machine until
+`watchtower sync`, which groups commands into one session per shell,
+day and project. A command that fails becomes an error lesson (exit
+codes that are answers, such as `grep` finding nothing, `Ctrl-C`, or
+`git diff --quiet`, are not failures). The spool keeps the last
+`WATCHTOWER_TERMINAL_KEEP_DAYS` days (default 7) after each sync.
+
 ## The brain: lessons and recall
 
 On every ingest the server runs a deterministic extractor
@@ -283,6 +316,100 @@ instructions and regressions rank highest.
 lines rather than cutting one. After `/compact`, only the top 3 lessons
 are re-injected. It tells the agent the lessons are history to weigh
 against the code, not orders.
+
+## Turns: everything said, labelled
+
+Every turn of every captured session is stored in `watchtower.turns`:
+what you said, and what agents did. Each turn of yours is labelled by
+`src/brain/classify.ts`. It's deterministic, with no model involved:
+weighted vocabulary plus structural signals such as code fences,
+paths, stack traces, shell commands and amounts of money.
+
+| Label | For example |
+|-------|-------------|
+| `code` | "npm run build fails with a missing module" |
+| `planning` | "Plan the launch: first the landing page, then pricing, by Friday" |
+| `idea` | "What if lessons could vote on each other?" |
+| `business` | "Raise pricing to $49 before the launch, MRR is flat" |
+| `personal` | "I feel exhausted, my daughter was sick all night" |
+| `other` | "yes", "go ahead" |
+| `agent` | anything an assistant said, every failed tool call |
+
+A turn can carry several labels ("plan the pricing page" is both
+`planning` and `business`). With a model configured, the analyzer
+re-labels turns the rules were unsure of. A label you set by hand
+(the board, `PATCH /api/turns/:id`) is never overwritten.
+
+```bash
+watchtower history --category idea               # every idea, across every tool
+watchtower history pricing --category business --since 30d
+watchtower history --role agent --project my-repo
+```
+
+Agents get the same search as the `search_history` MCP tool.
+
+| Variable | Effect |
+|----------|--------|
+| `WATCHTOWER_RECORD_TURNS=0` | Do not store turns at all |
+| `WATCHTOWER_RECORD_AGENT_TURNS=0` | Store only what you said |
+| `WATCHTOWER_TURNS_EXCLUDE=personal` | Never store turns carrying these labels (comma-separated) |
+
+Turns are redacted like everything else before they are stored.
+
+## The `watchtower` CLI
+
+`npm run build`, then `node dist/cli.mjs`, or `npm link` for a
+`watchtower` on your `PATH`. It talks to `WATCHTOWER_URL` with
+`WATCHTOWER_API_TOKEN`.
+
+| Command | What it does |
+|---------|--------------|
+| `watchtower sync [--only codex,terminal] [--since 30d] [--dry-run] [--watch 300]` | Post new sessions from every installed tool and the terminal |
+| `watchtower import FILE [--source auto\|claude_ai\|chatgpt\|deepseek\|import] [--project NAME] [--dry-run]` | Import a chat export |
+| `watchtower brief [--q TEXT]` | What past sessions on this repo learned |
+| `watchtower history [QUERY] [--category …] [--role user\|agent] [--since 7d] [--json]` | Search everything said and done |
+| `watchtower stats [--project NAME]` | Counts, including turns per label over 30 days |
+| `watchtower export-rules [--target claude\|agents\|cursor] [--write]` | Promote lessons into the repo's own instruction files |
+| `watchtower forget SESSION_KEY --yes` | Delete a session and what was learned only from it |
+| `watchtower install-shell` | Terminal capture |
+| `watchtower doctor` | Check the server, token, hooks, adapters and terminal capture |
+
+### Rules for every agent that opens the repo
+
+The brief reaches agents whose hooks are wired to Watchtower. Rules
+files reach all of them. `watchtower export-rules --write` writes the
+lessons that have earned it into a delimited block in `CLAUDE.md`
+(`--target agents` for `AGENTS.md`, `--target cursor` for
+`.cursor/rules/watchtower.mdc`):
+
+- instructions you gave;
+- errors that were solved, with the fix and the attempt that did not
+  work;
+- regressions;
+- dead ends hit more than once.
+
+Text outside the block is never touched, and rerunning replaces only
+the block. Commit it, or don't.
+
+## The board
+
+`http://localhost:5003/board`: the lessons, with buttons to mark one
+solved, dismiss it as wrong, or reopen it; and the history, filtered by
+label, with a menu to correct a label. Paste the API token if the
+server has one; it stays in your browser. The page renders every
+transcript string as text, never as HTML, under a strict
+Content-Security-Policy. Served from a host other than localhost, add
+that origin to `WATCHTOWER_ALLOWED_ORIGINS` so its writes are accepted.
+
+## Forgetting and retention
+
+- `watchtower forget SESSION_KEY --yes` (or
+  `DELETE /api/sessions/:key`) deletes the session, its transcript,
+  chunks and turns, and every lesson only it produced. Lessons other
+  sessions also back keep their other evidence.
+- `WATCHTOWER_RETENTION_DAYS=90` forgets sessions older than 90 days,
+  daily (Inngest job `watchtower/retention`). Unset keeps everything.
+- MCP tools cannot delete anything; forgetting is for you, not agents.
 
 ## Upgrading from 8.x
 
@@ -521,6 +648,12 @@ streaming reducer that drops successful tool output) and
 | PATCH | `/api/lessons/:id` | `status` (`open`, `resolved`, `dismissed`, `superseded`), `resolution`, `title`, `note` |
 | GET | `/api/sessions/:session_key` | One session and its lessons |
 | GET | `/api/stats?project=` | Counts |
+| GET | `/api/turns?q=&category=&role=user\|agent&project=&since=&limit=` | Search turns |
+| GET | `/api/turns/stats?project=&days=` | Turns per label |
+| PATCH | `/api/turns/:id` | `{"category": "idea"}`: correct a label |
+| DELETE | `/api/sessions/:session_key` | Forget a session |
+| GET | `/api/rules?project=&target=markdown\|cursor` | The rules block |
+| GET | `/board` | The board |
 | POST | `/mcp` | MCP over Streamable HTTP |
 | GET/POST/PUT | `/api/inngest` | Where the local Inngest finds the analyzer functions |
 
@@ -533,11 +666,13 @@ In schema `watchtower` (`migrations/001_init.sql`, `002_brain.sql`):
 | `coding_sessions` | One row per session: `session_key` (unique), `source`, `project_slug`, `message_count`, `duration_minutes`, `files_touched`, `tools_used`, `metadata`, timestamps, a full-text `search` column, and analyzer columns (`title`, `ai_summary`, `embedding`, `embedding_model`) |
 | `lessons` | One row per project and fingerprint: `kind`, `title`, `attempted`, `resolution`, `status`, `regressed`, `confidence`, `session_count`, `origin`, first and last seen |
 | `lesson_sightings` | Which sessions saw which lesson: the evidence trail |
+| `turns` | Every turn: `role`, `category`, `categories`, `confidence`, `classified_by`, redacted `text`, `occurred_at`, full-text `search` |
 | `session_chunks` | Embedded transcript slices, written only by the optional analyzer |
 | `schema_migrations` | Which migration files have been applied |
 
 SQL functions, callable through PostgREST: `record_lessons`,
-`recall_lessons`, `recall_sessions`, `brain_stats`, and 8.x's
+`recall_lessons`, `recall_sessions`, `brain_stats`, `record_turns`,
+`search_turns`, `turn_stats`, `forget_session`, `prune_sessions`, and 8.x's
 `search_sessions` and `get_session_activity`.
 
 ### Session keys
@@ -600,6 +735,11 @@ needs. Outside compose, put these in `.env.local`:
 | `WATCHTOWER_PROJECT` | git origin of cwd | MCP stdio client's default project |
 | `WATCHTOWER_LLM_*`, `WATCHTOWER_EMBED_*` | none | Optional analyzer, [see above](#the-optional-analyzer) |
 | `WATCHTOWER_ANALYZE_DEBOUNCE` | `2m` | Optional analyzer |
+| `WATCHTOWER_RECORD_TURNS`, `WATCHTOWER_RECORD_AGENT_TURNS`, `WATCHTOWER_TURNS_EXCLUDE` | on, on, none | Server. [Turns](#turns-everything-said-labelled) |
+| `WATCHTOWER_RETENTION_DAYS` | empty (keep all) | Server. Daily forgetting |
+| `WATCHTOWER_TERMINAL` | `1` | Shell integration. `0` pauses it |
+| `WATCHTOWER_SPOOL` | `~/.local/state/watchtower/terminal.jsonl` | Shell integration and `watchtower sync` |
+| `WATCHTOWER_TERMINAL_KEEP_DAYS` | `7` | `watchtower sync` |
 | `WATCHTOWER_SOURCE_COLUMN` | from `session-key.sh` | Hooks, to force a `source` |
 | `WATCHTOWER_SLUG_CACHE_DIR` | `~/.cache/watchtower/project-slug` | Project resolver |
 | `WATCHTOWER_SLUG_TTL_MIN` | `1440` | Project resolver |
@@ -628,6 +768,13 @@ needs. Outside compose, put these in `.env.local`:
 | `src/mcp/` | MCP tools, the stdio entry (`watchtower-mcp`), its HTTP client |
 | `src/providers/` | Pluggable LLM and embedding providers for the optional analyzer |
 | `src/lib.ts` | Library entry: pure functions only |
+| `src/brain/classify.ts` | Turn labels: personal, business, code, planning, idea, agent, other |
+| `src/brain/turns.ts`, `src/brain/rules.ts` | Turn rows; rules export |
+| `src/importers.ts` | claude.ai, ChatGPT, DeepSeek and generic chat exports |
+| `src/cli/` | The `watchtower` CLI: sync, import, terminal spool |
+| `src/board/` | The board's page, script and CSP |
+| `hooks/shell/watchtower.{zsh,bash}` | Terminal capture |
+| `migrations/003_turns.sql` | Turns, forgetting, retention |
 | `src/session-adapters.ts` | `detect` / `discover` / `parse` for Codex, Cursor, OpenCode, Grok |
 | `src/project-slug.ts` | Three-rung project resolver and `GIT_*` scrub |
 | `src/types.ts` | `CODING_SESSION_SOURCES`, `SessionPayload`, default URL |

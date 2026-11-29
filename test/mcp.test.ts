@@ -19,6 +19,13 @@ const fake: BrainApi = {
   async updateLesson(id, p) { return { id, status: p.status ?? 'open' }; },
   async getSession() { return null; },
   async stats(project) { return { project, lessons: 1 }; },
+  async searchTurns(i) {
+    return [{ id: 't1', session_id: 's1', session_key: 'claude:abc', project_slug: 'repo', source: 'claude_code', role: 'user', tool: null, category: i.category ?? 'idea', categories: ['idea'], confidence: 0.8, classified_by: 'rules', text: 'What if lessons could vote?', occurred_at: '2026-11-20T10:00:00Z', rank: 0 }];
+  },
+  async turnStats() { return []; },
+  async relabelTurn(id, category) { return { id, category }; },
+  async forgetSession() { return { found: true }; },
+  async rules() { return ''; },
 };
 
 async function rpc(handler: ReturnType<typeof createMcpHandler>, id: number, method: string, params: unknown) {
@@ -39,7 +46,7 @@ test('MCP server lists the tools and answers recall with lesson ids', async () =
   await rpc(handler, 1, 'initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 't', version: '1' } });
   const list = await rpc(handler, 2, 'tools/list', {});
   const names = (list.result.tools as Array<{ name: string; annotations?: { readOnlyHint?: boolean } }>).map((t) => t.name).sort();
-  assert.deepEqual(names, ['get_session', 'recall', 'record_lesson', 'stats', 'update_lesson']);
+  assert.deepEqual(names, ['get_session', 'recall', 'record_lesson', 'search_history', 'stats', 'update_lesson']);
   const recallTool = list.result.tools.find((t: { name: string }) => t.name === 'recall');
   assert.equal(recallTool.annotations.readOnlyHint, true);
 
@@ -50,4 +57,15 @@ test('MCP server lists the tools and answers recall with lesson ids', async () =
 
   const bad = await rpc(handler, 4, 'tools/call', { name: 'update_lesson', arguments: { id: 'not-a-uuid', status: 'dismissed' } });
   assert.ok(bad.error !== undefined || bad.result?.isError === true, 'invalid id rejected');
+});
+
+test('MCP search_history filters by category', async () => {
+  const handler = createMcpHandler(() => createWatchtowerMcpServer(fake, { defaultProject: 'repo' }));
+  await rpc(handler, 1, 'initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 't', version: '1' } });
+  const call = await rpc(handler, 2, 'tools/call', { name: 'search_history', arguments: { category: 'idea' } });
+  const text = call.result.content[0].text as string;
+  assert.match(text, /\[idea\]/);
+  assert.match(text, /What if lessons could vote/);
+  const bad = await rpc(handler, 3, 'tools/call', { name: 'search_history', arguments: { category: 'gossip' } });
+  assert.ok(bad.error !== undefined || bad.result?.isError === true);
 });

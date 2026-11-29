@@ -1,0 +1,437 @@
+#!/usr/bin/env node
+/**
+ * `watchtower`: the command line for your Watchtower server.
+ *
+ *   watchtower sync            post new sessions from Codex, Cursor, OpenCode,
+ *                              Grok and your terminal (shell integration)
+ *   watchtower import FILE     import a chat export (claude.ai, ChatGPT, DeepSeek, …)
+ *   watchtower brief           what past sessions on this repo learned
+ *   watchtower history [Q]     search everything said and done, by category
+ *   watchtower stats           counts for this repo, or everything
+ *   watchtower export-rules    promote lessons into CLAUDE.md / AGENTS.md / Cursor rules
+ *   watchtower forget KEY      delete a session and what was learned only from it
+ *   watchtower install-shell   record terminal commands (Ghostty, iTerm, any terminal)
+ *   watchtower doctor          check the setup end to end
+ *
+ * Env: WATCHTOWER_URL (default http://localhost:5003), WATCHTOWER_API_TOKEN.
+ */
+
+import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync, copyFileSync, chmodSync } from 'node:fs';
+import { homedir, hostname } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { mergeRulesBlock } from '../brain/rules.js';
+import { TURN_CATEGORIES } from '../brain/classify.js';
+import { detectSource, parseExport, toPayloads, type ImportSource } from '../importers.js';
+import { httpBrain } from '../mcp/client.js';
+import { cwdIsRepo, resolveProjectSlug } from '../project-slug.js';
+import { ADAPTERS } from '../session-adapters.js';
+import { DEFAULT_WATCHTOWER_URL, type SessionPayload } from '../types.js';
+import { WATCHTOWER_VERSION } from '../version.js';
+import { loadState, saveState } from './state.js';
+import { readSpool, spoolPath, spoolToPayloads, trimSpool } from './terminal.js';
+
+const BASE = (process.env.WATCHTOWER_URL ?? (process.env.WATCHTOWER_SESSION_WEBHOOK_URL?.replace(/\/webhooks\/.*$/, '') || DEFAULT_WATCHTOWER_URL)).replace(/\/+$/, '');
+const TOKEN = process.env.WATCHTOWER_API_TOKEN;
+
+// ─── args ────────────────────────────────────────────────────────────────────
+
+interface Args {
+  _: string[];
+  flags: Record<string, string | boolean>;
+}
+
+export function parseArgs(argv: string[]): Args {
+  const out: Args = { _: [], flags: {} };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i] ?? '';
+    if (a.startsWith('--')) {
+      const [k, v] = a.slice(2).split('=', 2) as [string, string | undefined];
+      if (v !== undefined) out.flags[k] = v;
+      else if (argv[i + 1] !== undefined && !(argv[i + 1] ?? '').startsWith('--')) out.flags[k] = argv[++i] ?? '';
+      else out.flags[k] = true;
+    } else out._.push(a);
+  }
+  return out;
+}
+
+const flag = (a: Args, k: string): string | undefined => (typeof a.flags[k] === 'string' ? (a.flags[k] as string) : undefined);
+const has = (a: Args, k: string): boolean => a.flags[k] !== undefined && a.flags[k] !== false;
+
+/** "30d", "12h", "2026-11-01" -> epoch ms. */
+export function parseSince(v: string | undefined, fallbackMs: number): number {
+  if (v === undefined) return fallbackMs;
+  const m = /^(\d+)([smhdw])$/.exec(v);
+  if (m !== null) {
+    const unit = { s: 1e3, m: 6e4, h: 36e5, d: 864e5, w: 6048e5 }[m[2] as 's' | 'm' | 'h' | 'd' | 'w'];
+    return Date.now() - Number(m[1]) * unit;
+  }
+  const t = Date.parse(v);
+  if (Number.isNaN(t)) throw new Error(`--since ${v}: use 30d, 12h, or a date`);
+  return t;
+}
+
+function die(msg: string): never {
+  process.stderr.write(`watchtower: ${msg}\n`);
+  process.exit(1);
+}
+
+// ─── posting ─────────────────────────────────────────────────────────────────
+
+function headers(): Record<string, string> {
+  const h: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (TOKEN !== undefined && TOKEN !== '') h.Authorization = `Bearer ${TOKEN}`;
+  return h;
+}
+
+/** Resolve the project the way the hooks do, then POST. */
+export async function postSession(p: SessionPayload): Promise<{ lessons?: number; turns?: number }> {
+  const payload: Record<string, unknown> = { ...p };
+  delete payload.mentioned_paths;
+  if (p.cwd !== undefined && p.cwd !== '' && existsSync(p.cwd)) {
+    const slug = resolveProjectSlug(p.cwd, process.env);
+    if (slug !== undefined) payload.project_slug = slug;
+    payload.cwd_is_repo = cwdIsRepo(p.cwd, process.env);
+  }
+  if (/ora-watchtower\.(fly\.dev|internal)/i.test(BASE)) die('refusing to post to Braintied production. Point WATCHTOWER_URL at your own server.');
+  const res = await fetch(`${BASE}/webhooks/session`, { method: 'POST', headers: headers(), body: JSON.stringify(payload), signal: AbortSignal.timeout(120_000) });
+  if (!res.ok) throw new Error(`POST ${p.session_key}: ${res.status} ${(await res.text()).slice(0, 200)}`);
+  return (await res.json()) as { lessons?: number; turns?: number };
+}
+
+// ─── commands ────────────────────────────────────────────────────────────────
+
+async function cmdSync(a: Args): Promise<void> {
+  const dry = has(a, 'dry-run');
+  const only = flag(a, 'only')?.split(',').map((s) => s.trim());
+  const state = loadState();
+  let posted = 0;
+  let failed = 0;
+  let lessons = 0;
+
+  for (const adapter of ADAPTERS) {
+    if (adapter.postsSession === false) continue; // Claude Code rows belong to its hooks
+    if (only !== undefined && !only.includes(adapter.id)) continue;
+    if (!adapter.detect()) continue;
+    const since = parseSince(flag(a, 'since'), (state.lastRunMs[adapter.id] ?? Date.now() - 30 * 864e5) - 36e5);
+    const found = adapter.discover(since);
+    let n = 0;
+    for (const file of found) {
+      const key = `${adapter.id}:${String(file['path'] ?? JSON.stringify(file))}`;
+      if ((state.sent[key] ?? 0) >= file.mtimeMs && !has(a, 'force')) continue;
+      try {
+        const payload = await adapter.parse(file);
+        if (payload === null) continue;
+        if (dry) {
+          process.stdout.write(`would post ${payload.session_key} (${payload.messages.length} messages)\n`);
+        } else {
+          const r = await postSession(payload);
+          lessons += r.lessons ?? 0;
+          state.sent[key] = file.mtimeMs;
+          posted++;
+        }
+        n++;
+      } catch (err) {
+        failed++;
+        process.stderr.write(`watchtower: ${adapter.id} ${String(file['path'] ?? '')}: ${err instanceof Error ? err.message : String(err)}\n`);
+      }
+    }
+    if (!dry) state.lastRunMs[adapter.id] = Date.now();
+    if (n > 0 || found.length > 0) process.stdout.write(`${adapter.id}: ${n} session(s)${dry ? ' (dry run)' : ''}\n`);
+  }
+
+  if (only === undefined || only.includes('terminal')) {
+    const spool = spoolPath();
+    const lines = readSpool(spool);
+    if (lines.length > 0) {
+      const slugCache = new Map<string, string | null>();
+      const project = (cwd: string) => {
+        if (!slugCache.has(cwd)) slugCache.set(cwd, cwd !== '' && existsSync(cwd) && cwdIsRepo(cwd, process.env) ? (resolveProjectSlug(cwd, process.env) ?? null) : null);
+        return slugCache.get(cwd) ?? null;
+      };
+      let n = 0;
+      for (const p of spoolToPayloads(lines, project, hostname())) {
+        const lastTs = Date.parse(p.session_ended_at ?? '') || 0;
+        if ((state.sent[p.session_key] ?? 0) >= lastTs && !has(a, 'force')) continue;
+        if (dry) {
+          process.stdout.write(`would post ${p.session_key} (${p.messages.length} messages)\n`);
+          n++;
+          continue;
+        }
+        try {
+          // cwd is already resolved per group; do not let postSession re-resolve it to a different repo.
+          const r = await postSession({ ...p, cwd: undefined });
+          lessons += r.lessons ?? 0;
+          state.sent[p.session_key] = lastTs;
+          posted++;
+          n++;
+        } catch (err) {
+          failed++;
+          process.stderr.write(`watchtower: terminal ${p.session_key}: ${err instanceof Error ? err.message : String(err)}\n`);
+        }
+      }
+      process.stdout.write(`terminal: ${n} session(s)${dry ? ' (dry run)' : ''}\n`);
+      if (!dry && failed === 0) trimSpool(spool, Number(process.env.WATCHTOWER_TERMINAL_KEEP_DAYS ?? 7));
+    }
+  }
+
+  if (!dry) saveState(state);
+  process.stdout.write(`posted ${posted}, ${lessons} lesson(s) recorded${failed > 0 ? `, ${failed} failed` : ''}\n`);
+  if (failed > 0) process.exitCode = 1;
+}
+
+async function cmdImport(a: Args): Promise<void> {
+  const file = a._[1];
+  if (file === undefined) die('usage: watchtower import FILE [--source auto|claude_ai|chatgpt|deepseek|import] [--project NAME] [--dry-run]');
+  if (!existsSync(file)) die(`${file}: no such file`);
+  if (statSync(file).size > 2_000_000_000) die(`${file}: larger than 2 GB; split it first`);
+  const text = readFileSync(file, 'utf8');
+  const wanted = flag(a, 'source') ?? 'auto';
+  const valid = ['auto', 'claude_ai', 'chatgpt', 'deepseek', 'import'];
+  if (!valid.includes(wanted)) die(`--source must be one of ${valid.join(', ')}`);
+  const source = (wanted === 'auto' ? detectSource(text) : wanted) as ImportSource;
+  const conversations = parseExport(text);
+  const payloads = toPayloads(conversations, source, flag(a, 'project') ?? null);
+  process.stdout.write(`${file}: ${payloads.length} conversation(s), read as ${source}\n`);
+  if (has(a, 'dry-run')) {
+    for (const p of payloads.slice(0, 20)) process.stdout.write(`  ${p.session_key}  ${p.messages.length} messages  ${String(p.metadata?.title ?? '')}\n`);
+    if (payloads.length > 20) process.stdout.write(`  … and ${payloads.length - 20} more\n`);
+    return;
+  }
+  let lessons = 0;
+  let turns = 0;
+  let done = 0;
+  for (const p of payloads) {
+    const r = await postSession(p);
+    lessons += r.lessons ?? 0;
+    turns += r.turns ?? 0;
+    done++;
+    if (done % 50 === 0) process.stdout.write(`  ${done}/${payloads.length}\n`);
+  }
+  process.stdout.write(`imported ${done} conversation(s): ${turns} turn(s), ${lessons} lesson(s)\n`);
+}
+
+function currentProject(a: Args): string | null {
+  const explicit = flag(a, 'project');
+  if (explicit !== undefined) return explicit === 'all' ? null : explicit;
+  return resolveProjectSlug(process.cwd(), process.env) ?? null;
+}
+
+async function cmdBrief(a: Args): Promise<void> {
+  const api = httpBrain(BASE, TOKEN);
+  const query = flag(a, 'q') ?? (a._.slice(1).join(' ') || null);
+  const md = await api.brief({ project: currentProject(a), query, reason: query !== null ? 'query' : 'startup' });
+  process.stdout.write(md === '' ? 'Nothing learned for this project yet.\n' : `${md}\n`);
+}
+
+async function cmdHistory(a: Args): Promise<void> {
+  const api = httpBrain(BASE, TOKEN);
+  const category = flag(a, 'category');
+  if (category !== undefined && !(TURN_CATEGORIES as readonly string[]).includes(category)) die(`--category must be one of ${TURN_CATEGORIES.join(', ')}`);
+  const since = flag(a, 'since');
+  const hits = await api.searchTurns({
+    query: a._.slice(1).join(' ') || null,
+    category: (category as (typeof TURN_CATEGORIES)[number] | undefined) ?? null,
+    role: (flag(a, 'role') as 'user' | 'agent' | undefined) ?? null,
+    project: flag(a, 'project') ?? null,
+    since: since !== undefined ? new Date(parseSince(since, 0)).toISOString() : null,
+    limit: Number(flag(a, 'limit') ?? 30),
+  });
+  if (has(a, 'json')) {
+    process.stdout.write(`${JSON.stringify(hits, null, 2)}\n`);
+    return;
+  }
+  if (hits.length === 0) {
+    process.stdout.write('Nothing matched.\n');
+    return;
+  }
+  for (const h of hits) {
+    const when = h.occurred_at.slice(0, 16).replace('T', ' ');
+    process.stdout.write(`${when}  ${h.category.padEnd(8)}  ${(h.source + (h.project_slug !== null ? `/${h.project_slug}` : '')).padEnd(24)}  ${h.text.replace(/\s+/g, ' ').slice(0, 140)}\n`);
+  }
+}
+
+async function cmdStats(a: Args): Promise<void> {
+  const api = httpBrain(BASE, TOKEN);
+  process.stdout.write(`${JSON.stringify(await api.stats(flag(a, 'project') ?? null), null, 2)}\n`);
+}
+
+async function cmdExportRules(a: Args): Promise<void> {
+  const api = httpBrain(BASE, TOKEN);
+  const target = flag(a, 'target') ?? 'claude';
+  if (!['claude', 'agents', 'cursor'].includes(target)) die('--target must be claude, agents or cursor');
+  const project = currentProject(a);
+  const text = await api.rules(project, target === 'cursor' ? 'cursor' : 'markdown');
+  if (!has(a, 'write')) {
+    process.stdout.write(text);
+    return;
+  }
+  const dir = flag(a, 'dir') ?? process.cwd();
+  const file = target === 'cursor' ? path.join(dir, '.cursor', 'rules', 'watchtower.mdc') : path.join(dir, target === 'agents' ? 'AGENTS.md' : 'CLAUDE.md');
+  mkdirSync(path.dirname(file), { recursive: true });
+  const next = target === 'cursor' ? text : mergeRulesBlock(existsSync(file) ? readFileSync(file, 'utf8') : '', text);
+  writeFileSync(file, next);
+  process.stdout.write(`wrote ${file}\n`);
+}
+
+async function cmdForget(a: Args): Promise<void> {
+  const key = a._[1];
+  if (key === undefined) die('usage: watchtower forget SESSION_KEY --yes');
+  if (!has(a, 'yes')) die(`this deletes ${key}, its transcript, its turns, and lessons only it produced. Re-run with --yes.`);
+  const api = httpBrain(BASE, TOKEN);
+  process.stdout.write(`${JSON.stringify(await api.forgetSession(key))}\n`);
+}
+
+function shellDir(): string {
+  return path.join(process.env.XDG_CONFIG_HOME ?? path.join(homedir(), '.config'), 'watchtower', 'shell');
+}
+
+function repoShellSource(name: string): string {
+  // dist/cli.mjs -> ../hooks/shell, and src/cli/index.ts -> ../../hooks/shell
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  for (const rel of ['../hooks/shell', '../../hooks/shell']) {
+    const p = path.resolve(here, rel, name);
+    if (existsSync(p)) return p;
+  }
+  die(`cannot find hooks/shell/${name} next to this install`);
+}
+
+async function cmdInstallShell(a: Args): Promise<void> {
+  const shell = flag(a, 'shell') ?? (process.env.SHELL?.includes('zsh') === true ? 'zsh' : 'bash');
+  if (shell !== 'zsh' && shell !== 'bash') die('--shell must be zsh or bash');
+  const dest = path.join(shellDir(), `watchtower.${shell}`);
+  mkdirSync(path.dirname(dest), { recursive: true });
+  copyFileSync(repoShellSource(`watchtower.${shell}`), dest);
+  chmodSync(dest, 0o644);
+  const rc = path.join(homedir(), shell === 'zsh' ? '.zshrc' : '.bashrc');
+  const line = `[ -f "${dest}" ] && source "${dest}"  # Watchtower terminal capture`;
+  const content = existsSync(rc) ? readFileSync(rc, 'utf8') : '';
+  if (!content.includes(dest)) writeFileSync(rc, `${content}${content.endsWith('\n') || content === '' ? '' : '\n'}${line}\n`);
+  process.stdout.write(
+    `installed ${dest}\nsourced from ${rc}\n\nOpen a new terminal. Commands are spooled locally to ${spoolPath()} (mode 600);\n` +
+      'output is never recorded, and a command starting with a space is skipped.\n' +
+      '`watchtower sync` posts them to your server. Turn off for a shell: export WATCHTOWER_TERMINAL=0\n',
+  );
+}
+
+async function cmdDoctor(): Promise<void> {
+  const ok = (m: string) => process.stdout.write(`  ok    ${m}\n`);
+  const bad = (m: string) => {
+    process.stdout.write(`  FAIL  ${m}\n`);
+    process.exitCode = 1;
+  };
+  const warn = (m: string) => process.stdout.write(`  warn  ${m}\n`);
+  process.stdout.write(`watchtower ${WATCHTOWER_VERSION}, server ${BASE}\n`);
+  if (/ora-watchtower/i.test(BASE)) bad('WATCHTOWER_URL names Braintied\'s host; point it at your own server');
+  try {
+    const res = await fetch(`${BASE}/health?deep=1`, { signal: AbortSignal.timeout(5000) });
+    const body = (await res.json()) as { db?: boolean; version?: string };
+    if (body.db === true) ok(`server up, database reachable (server ${body.version ?? '?'})`);
+    else bad('server answered but the database is not reachable');
+  } catch (err) {
+    bad(`server not reachable: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  try {
+    await httpBrain(BASE, TOKEN).stats(null);
+    ok(`API answers${TOKEN !== undefined && TOKEN !== '' ? ' with your token' : ''}`);
+  } catch (err) {
+    const m = err instanceof Error ? err.message : String(err);
+    if (m.includes('401')) bad('API refused the request: set WATCHTOWER_API_TOKEN to the server\'s token');
+    else bad(`API: ${m}`);
+  }
+  const hookDir = path.join(process.env.CLAUDE_CONFIG_DIR ?? path.join(homedir(), '.claude'), 'hooks', 'watchtower');
+  if (existsSync(path.join(hookDir, 'lib', 'refuse-hosted.sh'))) ok('Claude Code hooks installed with their lib');
+  else if (existsSync(path.join(homedir(), '.claude', 'hooks', 'session-ingest.sh'))) bad('8.x hooks without lib/: run npm run install-hooks');
+  else warn('Claude Code hooks not installed (npm run install-hooks)');
+  const settings = path.join(process.env.CLAUDE_CONFIG_DIR ?? path.join(homedir(), '.claude'), 'settings.json');
+  if (existsSync(settings) && readFileSync(settings, 'utf8').includes('hooks/watchtower/session-track.sh')) ok('SessionStart brief registered');
+  else warn('SessionStart brief not registered in settings.json');
+  for (const adapter of ADAPTERS) {
+    if (adapter.postsSession === false) continue;
+    if (adapter.detect()) ok(`${adapter.id} found on this machine (watchtower sync picks it up)`);
+  }
+  const spool = spoolPath();
+  if (existsSync(spool)) ok(`terminal capture on: ${readSpool(spool).length} command(s) waiting for sync`);
+  else warn('terminal capture not installed (watchtower install-shell)');
+  if (TOKEN === undefined || TOKEN === '') warn('no WATCHTOWER_API_TOKEN: fine on localhost only');
+}
+
+const HELP = `watchtower ${WATCHTOWER_VERSION}
+
+  sync [--only codex,cursor,opencode,grok,terminal] [--since 30d] [--dry-run] [--force] [--watch SECONDS]
+  import FILE [--source auto|claude_ai|chatgpt|deepseek|import] [--project NAME] [--dry-run]
+  brief [--project NAME|all] [--q TEXT]
+  history [QUERY] [--category ${TURN_CATEGORIES.join('|')}] [--role user|agent] [--project NAME] [--since 7d] [--limit N] [--json]
+  stats [--project NAME]
+  export-rules [--target claude|agents|cursor] [--project NAME] [--write] [--dir PATH]
+  forget SESSION_KEY --yes
+  install-shell [--shell zsh|bash]
+  doctor
+
+Server: WATCHTOWER_URL (default ${DEFAULT_WATCHTOWER_URL}); token: WATCHTOWER_API_TOKEN.
+`;
+
+export async function main(argv = process.argv.slice(2)): Promise<void> {
+  const a = parseArgs(argv);
+  const cmd = a._[0];
+  switch (cmd) {
+    case 'sync': {
+      const watch = flag(a, 'watch');
+      await cmdSync(a);
+      if (watch !== undefined) {
+        const every = Math.max(30, Number(watch)) * 1000;
+        for (;;) {
+          await new Promise((r) => setTimeout(r, every));
+          await cmdSync(a).catch((err) => process.stderr.write(`watchtower: ${err instanceof Error ? err.message : String(err)}\n`));
+        }
+      }
+      return;
+    }
+    case 'import':
+      return cmdImport(a);
+    case 'brief':
+      return cmdBrief(a);
+    case 'history':
+      return cmdHistory(a);
+    case 'stats':
+      return cmdStats(a);
+    case 'export-rules':
+      return cmdExportRules(a);
+    case 'forget':
+      return cmdForget(a);
+    case 'install-shell':
+      return cmdInstallShell(a);
+    case 'doctor':
+      return cmdDoctor();
+    case undefined:
+    case 'help':
+    case '--help':
+      process.stdout.write(HELP);
+      return;
+    case 'version':
+      process.stdout.write(`${WATCHTOWER_VERSION}\n`);
+      return;
+    default:
+      die(`unknown command "${cmd}"\n\n${HELP}`);
+  }
+}
+
+function invokedDirectly(): boolean {
+  const entry = process.argv[1];
+  if (entry === undefined) return false;
+  try {
+    // npm links the bin; compare the real file, not the link's name.
+    return realpathSync(entry) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+if (invokedDirectly()) {
+  // `watchtower history | head` closes the pipe early; that is not an error.
+  process.stdout.on('error', (err: NodeJS.ErrnoException) => {
+    if (err.code === 'EPIPE') process.exit(process.exitCode ?? 0);
+    throw err;
+  });
+  main().catch((err) => die(err instanceof Error ? err.message : String(err)));
+}

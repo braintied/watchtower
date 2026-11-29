@@ -13,6 +13,7 @@ import type { Context } from 'hono';
 import { extractLessons } from '../brain/extract.js';
 import { recordLessons } from '../brain/service.js';
 import { parseRawContent, turnsFromMessages, type Turn } from '../brain/transcript.js';
+import { buildTurnRows, recordTurns } from '../brain/turns.js';
 import { queryWatchtower } from '../lib/db.js';
 import { inngest } from '../inngest/client.js';
 import { logger } from '../lib/logger.js';
@@ -257,6 +258,7 @@ export async function handleSessionWebhook(c: Context): Promise<Response> {
   // inline so lessons exist even with no job runner. Failure here must
   // never turn a stored session into an error the hook reads as lost.
   let lessonsRecorded = 0;
+  let turnsRecorded = 0;
   try {
     const raw = (insertPayload.metadata as Record<string, unknown> | undefined)?.raw_content;
     let turns: Turn[] = [];
@@ -267,6 +269,14 @@ export async function handleSessionWebhook(c: Context): Promise<Response> {
     }
     if (turns.length > 0) {
       lessonsRecorded = await recordLessons(insertedData.id, projectSlug, extractLessons(turns, projectSlug));
+      try {
+        turnsRecorded = await recordTurns(insertedData.id, projectSlug, body.source, buildTurnRows(turns, { inRepo: body.cwd_is_repo }));
+      } catch (err) {
+        logger.warn(
+          { sessionId: insertedData.id, error: err instanceof Error ? err.message : String(err) },
+          '[Watchtower/SessionWebhook] Stored, but recording turns failed',
+        );
+      }
     }
   } catch (err) {
     logger.warn(
@@ -303,5 +313,6 @@ export async function handleSessionWebhook(c: Context): Promise<Response> {
     status: 'ok',
     session_id: insertedData.id,
     lessons: lessonsRecorded,
+    turns: turnsRecorded,
   });
 }
