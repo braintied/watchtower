@@ -10,6 +10,7 @@
 
 import type { RecalledLesson, RecalledSession } from '../brain/brief.js';
 import type { BrainApi, LessonPatch, NewLesson, RecallInput, TurnHit, TurnSearch } from '../brain/service.js';
+import type { Digest } from '../brain/digest.js';
 import { DEFAULT_WATCHTOWER_URL } from '../types.js';
 
 export function httpBrain(baseUrl = process.env.WATCHTOWER_URL ?? DEFAULT_WATCHTOWER_URL, token = process.env.WATCHTOWER_API_TOKEN): BrainApi {
@@ -44,9 +45,10 @@ export function httpBrain(baseUrl = process.env.WATCHTOWER_URL ?? DEFAULT_WATCHT
     recall: (i: RecallInput) =>
       call<{ project: string | null; lessons: RecalledLesson[]; sessions: RecalledSession[] }>(
         'GET',
-        `/api/recall${qs({ project: i.project, q: i.query, limit: i.limit, include_resolved: i.include_resolved })}`,
+        `/api/recall${qs({ project: i.project, q: i.query, limit: i.limit, include_resolved: i.include_resolved, files: i.files?.join(',') })}`,
       ),
-    brief: (i) => call<string>('GET', `/api/brief${qs({ project: i.project, q: i.query, reason: i.reason, max_chars: i.max_chars, limit: i.limit })}`, undefined, true),
+    brief: (i) => call<string>('GET', `/api/brief${qs({ project: i.project, q: i.query, reason: i.reason, max_chars: i.max_chars, limit: i.limit, files: i.files?.join(',') })}`, undefined, true),
+    digest: (project: string | null, days: number) => call<Digest>('GET', `/api/digest${qs({ project, days })}`),
     addLesson: (i: NewLesson) => call<{ id: string }>('POST', '/api/lessons', i),
     updateLesson: (id: string, p: LessonPatch) => call<{ id: string; status: string }>('PATCH', `/api/lessons/${encodeURIComponent(id)}`, p),
     getSession: (key: string) => call<Record<string, unknown> | null>('GET', `/api/sessions/${encodeURIComponent(key)}`),

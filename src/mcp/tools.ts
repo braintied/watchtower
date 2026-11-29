@@ -10,6 +10,7 @@
 import { McpServer } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 import { formatLesson } from '../brain/brief.js';
+import { renderDigest } from '../brain/digest.js';
 import type { BrainApi } from '../brain/service.js';
 import { LESSON_KINDS, LESSON_STATUSES } from '../brain/service.js';
 import { TURN_CATEGORIES } from '../brain/classify.js';
@@ -47,12 +48,13 @@ export function createWatchtowerMcpServer(api: BrainApi, opts: { defaultProject?
         query: z.string().max(8000).optional().describe('Error text, a task, or keywords.'),
         limit: z.number().int().min(1).max(50).optional().describe('Max lessons (default 12).'),
         include_resolved: z.boolean().optional().describe('Include lessons already marked resolved (default true; their fixes are often the useful part).'),
+        files: z.array(z.string()).max(100).optional().describe('Files you are about to change; lessons about them rank first.'),
       }),
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
     async (args) => {
       try {
-        const res = await api.recall({ project: project(args.project), query: args.query ?? null, limit: args.limit, include_resolved: args.include_resolved });
+        const res = await api.recall({ project: project(args.project), query: args.query ?? null, limit: args.limit, include_resolved: args.include_resolved, files: args.files });
         if (res.lessons.length === 0 && res.sessions.length === 0) {
           return text(`No lessons recorded${res.project !== null ? ` for ${res.project}` : ''}${args.query !== undefined ? ' matching that query' : ''}.`);
         }
@@ -177,6 +179,28 @@ export function createWatchtowerMcpServer(api: BrainApi, opts: { defaultProject?
             .map((h) => `- [${h.category}] ${h.occurred_at.slice(0, 16).replace('T', ' ')} ${h.source}${h.project_slug !== null ? `/${h.project_slug}` : ''} (${h.role}${h.tool !== null ? `:${h.tool}` : ''}): ${h.text.replace(/\s+/g, ' ').slice(0, 400)} [session_key: ${h.session_key}]`)
             .join('\n'),
         );
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'digest',
+    {
+      title: 'What happened lately',
+      description:
+        'A digest of a period across every tool: sessions by tool and project, errors solved (with time to fix), regressions, unsolved struggles, ' +
+        'errors common across 3+ projects, and the ideas and plans the human mentioned. Use it to catch up, plan the next session, or answer "what did I do this week".',
+      inputSchema: z.object({
+        project: z.string().optional().describe('Repository name; omit for everything.'),
+        days: z.number().int().min(1).max(365).optional().describe('Window in days (default 7).'),
+      }),
+      annotations: { readOnlyHint: true, openWorldHint: false },
+    },
+    async (args) => {
+      try {
+        return text(renderDigest(await api.digest(args.project ?? null, args.days ?? 7)));
       } catch (err) {
         return errorResult(err);
       }

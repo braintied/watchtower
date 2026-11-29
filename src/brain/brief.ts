@@ -23,6 +23,12 @@ export interface RecalledLesson {
   last_seen_at: string;
   origin: string;
   score: number;
+  files?: string[];
+  /** project | global | toolchain (an error signature seen in 3+ other projects) */
+  scope?: string;
+  project_count?: number | null;
+  /** The lesson is about a file being changed right now. */
+  file_match?: boolean;
 }
 
 export interface RecalledSession {
@@ -78,11 +84,50 @@ function key(s: string | null): string {
  */
 export function dedupeLessons(lessons: RecalledLesson[]): RecalledLesson[] {
   const resolutions = new Set(lessons.filter((l) => l.kind === 'error' && l.resolution !== null).map((l) => key(l.resolution)));
-  return lessons.filter((l) => !(l.kind === 'fix' && resolutions.has(key(l.title))));
+  const kept: RecalledLesson[] = [];
+  for (const l of lessons) {
+    if (l.kind === 'fix' && resolutions.has(key(l.title))) continue;
+    // Near-duplicates ("Raising the timeout did not work" / "raising the
+    // timeout does not work either"): keep the first, which ranks higher.
+    if (kept.some((k) => k.kind === l.kind && similar(k.title, l.title) >= 0.7)) continue;
+    kept.push(l);
+  }
+  return kept;
+}
+
+const STOP = new Set(['the', 'a', 'an', 'and', 'or', 'to', 'of', 'in', 'on', 'is', 'it', 'this', 'that', 'was', 'not', 'did', 'does', 'do', 'for', 'with', 'either', 'again', 'still']);
+function stems(s: string): Set<string> {
+  return new Set(
+    key(s)
+      .split(' ')
+      .filter((w) => w.length > 1 && !STOP.has(w))
+      .map((w) => w.replace(/(?:ing|ed|es|s)$/, '')),
+  );
+}
+
+/** Jaccard similarity of two titles' word stems, 0..1. */
+export function similar(a: string, b: string): number {
+  const x = stems(a);
+  const y = stems(b);
+  if (x.size === 0 || y.size === 0) return 0;
+  let both = 0;
+  for (const w of x) if (y.has(w)) both++;
+  return both / (x.size + y.size - both);
 }
 
 /** One markdown bullet per lesson. Exported for the MCP tools. */
 export function formatLesson(l: RecalledLesson, now: Date = new Date()): string {
+  return formatLessonCore(l, now) + lessonContext(l);
+}
+
+function lessonContext(l: RecalledLesson): string {
+  const notes: string[] = [];
+  if (l.scope === 'toolchain') notes.push(`seen in ${l.project_count ?? 3}+ projects${l.project_slug !== null ? `, e.g. ${l.project_slug}` : ''}`);
+  if (l.file_match === true && l.files !== undefined && l.files.length > 0) notes.push(`about ${l.files.slice(0, 2).join(', ')}, which you are changing`);
+  return notes.length === 0 ? '' : ` _(${notes.join('; ')})_`;
+}
+
+function formatLessonCore(l: RecalledLesson, now: Date): string {
   const title = oneLine(l.title, 220);
   const tried = l.attempted !== null ? ` Tried: ${oneLine(l.attempted, 160)}.` : '';
   const fixed = l.resolution !== null ? ` What worked: ${oneLine(l.resolution, 220)}` : '';

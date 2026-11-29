@@ -26,6 +26,9 @@ const fake: BrainApi = {
   async relabelTurn(id, category) { return { id, category }; },
   async forgetSession() { return { found: true }; },
   async rules() { return ''; },
+  async digest(project, days) {
+    return { days, project, sessions: 3, by_source: { claude_code: 2, codex: 1 }, by_project: {}, solved: [{ title: 'TypeError: boom', resolution: 'pin zod', project: 'repo', hours_to_fix: 2 }], new_errors: [], regressions: [], struggles: [], median_hours_to_fix: 2, turns: { code: 10, idea: 2 }, ideas: [{ text: 'What if lessons could vote?', at: '2026-11-20T10:00:00Z', source: 'claude_ai', project: null }], plans: [], toolchain: [] };
+  },
 };
 
 async function rpc(handler: ReturnType<typeof createMcpHandler>, id: number, method: string, params: unknown) {
@@ -46,7 +49,7 @@ test('MCP server lists the tools and answers recall with lesson ids', async () =
   await rpc(handler, 1, 'initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 't', version: '1' } });
   const list = await rpc(handler, 2, 'tools/list', {});
   const names = (list.result.tools as Array<{ name: string; annotations?: { readOnlyHint?: boolean } }>).map((t) => t.name).sort();
-  assert.deepEqual(names, ['get_session', 'recall', 'record_lesson', 'search_history', 'stats', 'update_lesson']);
+  assert.deepEqual(names, ['digest', 'get_session', 'recall', 'record_lesson', 'search_history', 'stats', 'update_lesson']);
   const recallTool = list.result.tools.find((t: { name: string }) => t.name === 'recall');
   assert.equal(recallTool.annotations.readOnlyHint, true);
 

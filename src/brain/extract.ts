@@ -38,12 +38,75 @@ export interface LessonCandidate {
   /** Turn index of the last time this was seen in the session. */
   turn_index: number;
   tool: string | null;
+  /**
+   * Project-independent identity of an error: the same failure in any repo.
+   * Three projects sharing one is a toolchain lesson, not a repo lesson.
+   */
+  signature?: string | null;
+  /** Files the lesson is about (repo-relative tails, at most 10). */
+  files?: string[];
 }
 
 const MAX_EXAMPLE = 500;
 const MAX_ATTEMPT = 300;
 const MAX_RESOLUTION = 400;
 const MAX_LESSONS_PER_SESSION = 40;
+
+const RE_FILE_REF = /(?:[\w@.+-]+\/)*[\w@+-][\w@.+-]*\.(?:tsx?|jsx?|mjs|cjs|py|rs|go|java|kt|rb|php|cs|cpp|cc|c|h|hpp|swift|sql|sh|json|ya?ml|toml|vue|svelte|css|scss|html|md|lock|gradle|tf)\b/g;
+
+/**
+ * Files a text mentions, as their last two path segments
+ * ("tests/auth.spec.ts"): stable across machines and checkouts, and
+ * specific enough to match what someone is editing now.
+ */
+export function filesIn(...texts: Array<string | null | undefined>): string[] {
+  const out = new Set<string>();
+  for (const t of texts) {
+    if (t === null || t === undefined) continue;
+    for (const m of t.matchAll(RE_FILE_REF)) {
+      const parts = m[0].split('/').filter((x) => x !== '' && x !== '.' && x !== '..');
+      if (parts.length === 0) continue;
+      const tail = parts.slice(-2).join('/');
+      if (/^\d/.test(tail) || /^v?\d+\.\d+/.test(parts.at(-1) ?? '')) continue; // versions, not files
+      out.add(tail);
+      if (out.size >= 10) break;
+    }
+  }
+  // "auth.spec.ts" and "tests/auth.spec.ts" are one file: keep the fuller.
+  const all = [...out];
+  return all.filter((f) => f.includes('/') || !all.some((g) => g !== f && g.endsWith(`/${f}`)));
+}
+
+/** The command a turn ran: a tool call's input, or a terminal line. */
+function commandOf(t: Turn | undefined): string | null {
+  if (t === undefined) return null;
+  if (t.role === 'tool') return t.text.trim() || null;
+  if (t.role === 'user' && t.tool === 'terminal' && t.text.startsWith('$ ')) return t.text.slice(2).trim() || null;
+  return null;
+}
+
+/**
+ * Did the command that produced the error at turn `at` later run cleanly?
+ * Then the commands in between are the fix, which is better evidence than
+ * any sentence the agent wrote about it.
+ */
+function inferredFix(turns: Turn[], at: number): string | null {
+  let cmd: string | null = null;
+  for (let j = at - 1; j >= Math.max(0, at - 3) && cmd === null; j--) cmd = commandOf(turns[j]);
+  if (cmd === null) return null;
+  const between: string[] = [];
+  for (let j = at + 1; j < turns.length; j++) {
+    const c = commandOf(turns[j]);
+    if (c === null) continue;
+    if (c === cmd) {
+      if (turns[j + 1]?.role === 'tool_error') return null; // failed again; a later run may still pass
+      const steps = between.filter((x, i, a) => a.indexOf(x) === i).slice(-5);
+      return steps.length > 0 ? `\`${cmd}\` passed after: ${steps.map((x) => `\`${clip(x, 120)}\``).join(', ')}` : `\`${cmd}\` passed on retry (likely flaky)`;
+    }
+    between.push(c);
+  }
+  return null;
+}
 
 // A line that is an error, not prose about errors.
 const RE_ERROR_LINE = new RegExp(
@@ -269,10 +332,12 @@ export function extractLessons(turns: Turn[], project: string | null): LessonCan
   }
 
   for (const e of errors.values()) {
-    // Resolved when the agent reported a fix or a success after the
-    // error's last appearance and the error never came back.
+    // Resolved when the same command later ran cleanly (the commands in
+    // between are the fix), or when the agent reported a fix or a success
+    // after the error's last appearance and the error never came back.
+    const inferred = inferredFix(turns, e.last);
     const fix = fixesAfter.find((f) => f.at > e.last);
-    const resolution = fix === undefined ? null : clip(fix.text, MAX_RESOLUTION);
+    const resolution = inferred !== null ? clip(inferred, MAX_RESOLUTION) : fix === undefined ? null : clip(fix.text, MAX_RESOLUTION);
     out.set(e.fingerprint, {
       kind: 'error',
       fingerprint: e.fingerprint,
@@ -283,10 +348,15 @@ export function extractLessons(turns: Turn[], project: string | null): LessonCan
       resolution,
       status: resolution === null ? 'open' : 'resolved',
       // An error seen more than once in one session is a real obstacle.
-      confidence: Math.min(0.95, 0.6 + 0.1 * (e.count - 1)),
+      confidence: Math.min(0.95, 0.6 + 0.1 * (e.count - 1) + (inferred !== null ? 0.1 : 0)),
       turn_index: e.last,
       tool: e.tool,
+      signature: fingerprintError(null, e.normalized, e.type),
+      files: filesIn(e.example, e.attempted),
     });
+  }
+  for (const l of out.values()) {
+    if (l.files === undefined) l.files = filesIn(l.title, l.attempted);
   }
 
   return Array.from(out.values())

@@ -198,6 +198,8 @@ Claude Code session mid-task can search it:
 | `record_lesson` | Save a root cause, dead end, fix, or constraint for future sessions |
 | `update_lesson` | Mark a lesson `resolved`, `dismissed` (wrong or noise; it stops appearing), or reopen it |
 | `get_session` | One past session: summary, decisions, files, its lessons, optionally the transcript |
+| `search_history` | Everything said and done, by label (`idea`, `planning`, `personal`, …), role, project, time and text |
+| `digest` | What happened over a period: solved (with time to fix), regressions, struggles, toolchain errors, ideas and plans |
 | `stats` | Counts: sessions, lessons, open and solved errors, regressions |
 
 Over stdio (the MCP process needs the server URL, never database
@@ -305,6 +307,31 @@ fingerprint; `watchtower.lesson_sightings` keeps which sessions saw it.
 - Wording chosen by a human, an agent or the analyzer is kept when the
   regex finds the same lesson again.
 
+**Fixes are inferred from evidence.** When a command fails and the same
+command later runs cleanly (in your terminal, or as an agent's tool
+call), the commands in between are recorded as what worked:
+`` `npm run build` passed after: `npm install zod@4`, `rm -rf dist` ``.
+A command that passes on a plain retry is marked likely flaky. This
+outranks anything the agent wrote about the fix.
+
+**Knowledge crosses projects.** Every error also gets a signature that
+ignores which repo it came from. An error seen in three or more
+projects is toolchain knowledge: it reaches the recall of every other
+project, once, with a solved instance preferred and a note saying how
+many projects hit it. Lessons that are project-less only because the
+session had no repo never become global; only lessons an agent or a
+human made global do.
+
+**Recall knows what you are working on.** Lessons remember the files
+they are about. The SessionStart hook sends the files changed in the
+working tree (paths only, at most 100) and the branch; per-prompt
+recall sends the files a prompt names; the MCP `recall` tool takes
+`files`. Lessons about those files rank 1.8× higher, and the brief says
+"about src/db.ts, which you are changing".
+
+**Near-duplicates collapse** ("Raising the timeout did not work" and
+"raising the timeout does not work either" are one line in the brief).
+
 **Recall** (`watchtower.recall_lessons`) ranks by confidence, how many
 sessions hit a lesson, and a 30-day half-life that never decays below
 a quarter. With a query it fuses full-text and (when an embedder is
@@ -369,6 +396,7 @@ Turns are redacted like everything else before they are stored.
 | `watchtower brief [--q TEXT]` | What past sessions on this repo learned |
 | `watchtower history [QUERY] [--category …] [--role user\|agent] [--since 7d] [--json]` | Search everything said and done |
 | `watchtower stats [--project NAME]` | Counts, including turns per label over 30 days |
+| `watchtower digest [--days 7] [--project NAME]` | What happened: sessions by tool and project, solved errors and time to fix, regressions, unsolved struggles, toolchain errors, your ideas and plans |
 | `watchtower export-rules [--target claude\|agents\|cursor] [--write]` | Promote lessons into the repo's own instruction files |
 | `watchtower forget SESSION_KEY --yes` | Delete a session and what was learned only from it |
 | `watchtower install-shell` | Terminal capture |
@@ -642,7 +670,7 @@ streaming reducer that drops successful tool output) and
 | POST | `/webhooks/session` | Ingest one session, extract lessons. Returns `{"status":"ok","session_id":"<uuid>","lessons":<n>}` |
 | POST | `/webhooks/session-start` | Record a session start. With `"recall": true`, returns `brief` |
 | GET | `/api/brief?project=&q=&reason=&max_chars=` | The brief, as markdown |
-| GET | `/api/recall?project=&q=&limit=&format=json\|markdown` | Lessons and related sessions |
+| GET | `/api/recall?project=&q=&limit=&files=a.ts,b.ts&format=json\|markdown` | Lessons (with `scope`: project, global, toolchain) and related sessions |
 | GET | `/api/lessons?project=&q=` | Lessons only |
 | POST | `/api/lessons` | Record a lesson (`project`, `kind`, `title`, `attempted?`, `resolution?`) |
 | PATCH | `/api/lessons/:id` | `status` (`open`, `resolved`, `dismissed`, `superseded`), `resolution`, `title`, `note` |
@@ -653,6 +681,7 @@ streaming reducer that drops successful tool output) and
 | PATCH | `/api/turns/:id` | `{"category": "idea"}`: correct a label |
 | DELETE | `/api/sessions/:session_key` | Forget a session |
 | GET | `/api/rules?project=&target=markdown\|cursor` | The rules block |
+| GET | `/api/digest?project=&days=&format=json\|markdown` | The digest |
 | GET | `/board` | The board |
 | POST | `/mcp` | MCP over Streamable HTTP |
 | GET/POST/PUT | `/api/inngest` | Where the local Inngest finds the analyzer functions |
@@ -672,7 +701,8 @@ In schema `watchtower` (`migrations/001_init.sql`, `002_brain.sql`):
 
 SQL functions, callable through PostgREST: `record_lessons`,
 `recall_lessons`, `recall_sessions`, `brain_stats`, `record_turns`,
-`search_turns`, `turn_stats`, `forget_session`, `prune_sessions`, and 8.x's
+`search_turns`, `turn_stats`, `forget_session`, `prune_sessions`, `digest`,
+`files_overlap`, and 8.x's
 `search_sessions` and `get_session_activity`.
 
 ### Session keys
@@ -775,6 +805,8 @@ needs. Outside compose, put these in `.env.local`:
 | `src/board/` | The board's page, script and CSP |
 | `hooks/shell/watchtower.{zsh,bash}` | Terminal capture |
 | `migrations/003_turns.sql` | Turns, forgetting, retention |
+| `migrations/004_intelligence.sql` | Error signatures, toolchain recall, file-aware recall, the digest |
+| `src/brain/digest.ts` | Renders the digest |
 | `src/session-adapters.ts` | `detect` / `discover` / `parse` for Codex, Cursor, OpenCode, Grok |
 | `src/project-slug.ts` | Three-rung project resolver and `GIT_*` scrub |
 | `src/types.ts` | `CODING_SESSION_SOURCES`, `SessionPayload`, default URL |

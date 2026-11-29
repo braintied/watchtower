@@ -17,6 +17,7 @@ import { fingerprintText } from './fingerprint.js';
 import { toTsQuery } from './query.js';
 import { TURN_CATEGORIES } from './classify.js';
 import { renderRules } from './rules.js';
+import type { Digest } from './digest.js';
 
 export const LESSON_KINDS = ['error', 'dead_end', 'fix', 'correction', 'insight'] as const;
 export const LESSON_STATUSES = ['open', 'resolved', 'dismissed', 'superseded'] as const;
@@ -27,6 +28,8 @@ export const RecallInputSchema = z.object({
   limit: z.number().int().min(1).max(50).optional(),
   include_resolved: z.boolean().optional(),
   include_sessions: z.boolean().optional(),
+  /** Files being changed right now; lessons about them rank higher. */
+  files: z.array(z.string().max(300)).max(200).optional(),
 });
 export type RecallInput = z.infer<typeof RecallInputSchema>;
 
@@ -98,6 +101,7 @@ export interface BrainApi {
   relabelTurn(id: string, category: (typeof TURN_CATEGORIES)[number]): Promise<{ id: string; category: string }>;
   forgetSession(key: string): Promise<Record<string, unknown>>;
   rules(project: string | null, target: 'markdown' | 'cursor'): Promise<string>;
+  digest(project: string | null, days: number): Promise<Digest>;
 }
 
 async function embedQuery(text: string | null | undefined): Promise<{ vector: string; model: string } | null> {
@@ -133,6 +137,8 @@ export async function recordLessons(
     resolution: l.resolution === null ? null : redactSecrets(l.resolution).redacted,
     status: l.status,
     confidence: l.confidence,
+    signature: l.signature ?? null,
+    files: l.files ?? [],
   }));
   const { data, error } = await rpcWatchtower('record_lessons', {
     p_session_id: sessionId,
@@ -159,6 +165,7 @@ export const brain: BrainApi = {
       p_limit: limit,
       p_include_global: true,
       p_include_resolved: input.include_resolved ?? true,
+      p_files: input.files !== undefined && input.files.length > 0 ? normalizeFiles(input.files) : null,
     });
     const sessionsReq =
       input.include_sessions === false
@@ -326,6 +333,12 @@ export const brain: BrainApi = {
     return res;
   },
 
+  async digest(project, days) {
+    const { data, error } = await rpcWatchtower('digest', { p_project_slug: project, p_days: days });
+    if (error !== null) throw new Error(`digest failed: ${error.message}`);
+    return data as Digest;
+  },
+
   async rules(project, target) {
     const res = await this.recall({ project, limit: 50, include_sessions: false });
     return renderRules(res.lessons, { project, target });
@@ -333,6 +346,16 @@ export const brain: BrainApi = {
 };
 
 export class NotFoundError extends Error {}
+
+/** Paths as lessons store them: the last two segments. */
+export function normalizeFiles(files: string[]): string[] {
+  const out = new Set<string>();
+  for (const f of files) {
+    const parts = f.trim().replace(/\\/g, '/').split('/').filter((x) => x !== '' && x !== '.');
+    if (parts.length > 0) out.add(parts.slice(-2).join('/'));
+  }
+  return [...out].slice(0, 200);
+}
 
 /** Distinct informative terms two texts have in common (see toTsQuery). */
 export function sharedTerms(a: string, b: string): number {

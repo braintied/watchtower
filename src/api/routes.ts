@@ -15,11 +15,17 @@ import { z } from 'zod';
 import { brain, LessonPatchSchema, NewLessonSchema, NotFoundError, TurnSearchSchema } from '../brain/service.js';
 import { TURN_CATEGORIES } from '../brain/classify.js';
 import { renderBrief } from '../brain/brief.js';
+import { renderDigest } from '../brain/digest.js';
 import { logger } from '../lib/logger.js';
 
 function param(c: Context, name: string): string | null {
   const v = c.req.query(name);
   return v === undefined || v.trim() === '' ? null : v.trim();
+}
+
+function filesParam(c: Context): string[] | undefined {
+  const v = param(c, 'files');
+  return v === null ? undefined : v.split(',').map((f) => f.trim()).filter((f) => f !== '').slice(0, 200);
 }
 
 function intParam(c: Context, name: string, min: number, max: number): number | undefined {
@@ -56,6 +62,7 @@ export function brainRoutes(): Hono {
         query,
         limit: intParam(c, 'limit', 1, 50),
         include_resolved: param(c, 'include_resolved') !== 'false',
+        files: filesParam(c),
       });
       if (param(c, 'format') === 'markdown') {
         const md = renderBrief(res.lessons, res.sessions, {
@@ -79,6 +86,7 @@ export function brainRoutes(): Hono {
         reason: param(c, 'reason') ?? 'startup',
         max_chars: intParam(c, 'max_chars', 200, 9500),
         limit: intParam(c, 'limit', 1, 50),
+        files: filesParam(c),
       });
       return c.text(md, 200, { 'Content-Type': 'text/markdown; charset=utf-8' });
     } catch (err) {
@@ -182,6 +190,16 @@ export function brainRoutes(): Hono {
     try {
       const target = param(c, 'target') === 'cursor' ? 'cursor' : 'markdown';
       return c.text(await brain.rules(param(c, 'project'), target), 200, { 'Content-Type': 'text/markdown; charset=utf-8' });
+    } catch (err) {
+      return fail(c, err);
+    }
+  });
+
+  api.get('/digest', async (c) => {
+    try {
+      const d = await brain.digest(param(c, 'project'), intParam(c, 'days', 1, 365) ?? 7);
+      if (param(c, 'format') === 'markdown') return c.text(renderDigest(d), 200, { 'Content-Type': 'text/markdown; charset=utf-8' });
+      return c.json(d);
     } catch (err) {
       return fail(c, err);
     }

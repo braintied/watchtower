@@ -8,6 +8,7 @@
  *   watchtower brief           what past sessions on this repo learned
  *   watchtower history [Q]     search everything said and done, by category
  *   watchtower stats           counts for this repo, or everything
+ *   watchtower digest          what happened this week: solved, struggles, ideas, plans
  *   watchtower export-rules    promote lessons into CLAUDE.md / AGENTS.md / Cursor rules
  *   watchtower forget KEY      delete a session and what was learned only from it
  *   watchtower install-shell   record terminal commands (Ghostty, iTerm, any terminal)
@@ -21,6 +22,7 @@ import { homedir, hostname } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { mergeRulesBlock } from '../brain/rules.js';
+import { renderDigest } from '../brain/digest.js';
 import { TURN_CATEGORIES } from '../brain/classify.js';
 import { detectSource, parseExport, toPayloads, type ImportSource } from '../importers.js';
 import { httpBrain } from '../mcp/client.js';
@@ -251,6 +253,13 @@ async function cmdHistory(a: Args): Promise<void> {
   }
 }
 
+async function cmdDigest(a: Args): Promise<void> {
+  const api = httpBrain(BASE, TOKEN);
+  const project = flag(a, 'project') ?? null;
+  const d = await api.digest(project === 'all' ? null : project, Number(flag(a, 'days') ?? 7));
+  process.stdout.write(has(a, 'json') ? `${JSON.stringify(d, null, 2)}\n` : `${renderDigest(d)}\n`);
+}
+
 async function cmdStats(a: Args): Promise<void> {
   const api = httpBrain(BASE, TOKEN);
   process.stdout.write(`${JSON.stringify(await api.stats(flag(a, 'project') ?? null), null, 2)}\n`);
@@ -363,6 +372,7 @@ const HELP = `watchtower ${WATCHTOWER_VERSION}
   brief [--project NAME|all] [--q TEXT]
   history [QUERY] [--category ${TURN_CATEGORIES.join('|')}] [--role user|agent] [--project NAME] [--since 7d] [--limit N] [--json]
   stats [--project NAME]
+  digest [--days 7] [--project NAME] [--json]
   export-rules [--target claude|agents|cursor] [--project NAME] [--write] [--dir PATH]
   forget SESSION_KEY --yes
   install-shell [--shell zsh|bash]
@@ -395,6 +405,8 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
       return cmdHistory(a);
     case 'stats':
       return cmdStats(a);
+    case 'digest':
+      return cmdDigest(a);
     case 'export-rules':
       return cmdExportRules(a);
     case 'forget':

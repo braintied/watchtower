@@ -61,6 +61,17 @@ fi
 RECALL=true
 [ "${WATCHTOWER_RECALL:-1}" = "0" ] && RECALL=false
 
+# What is being changed right now: lessons about these files rank first.
+# Paths only, never contents; at most 100; nothing outside a git repo.
+FILES_JSON='[]'
+BRANCH=""
+if git -C "$DIRECTORY" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  FILES_JSON=$(git -C "$DIRECTORY" status --porcelain=v1 --untracked-files=all 2>/dev/null \
+    | cut -c4- | sed 's/.* -> //' | head -100 | jq -R -s -c 'split("\n") | map(select(length > 0))' 2>/dev/null)
+  [ -n "$FILES_JSON" ] || FILES_JSON='[]'
+  BRANCH=$(git -C "$DIRECTORY" rev-parse --abbrev-ref HEAD 2>/dev/null || true)
+fi
+
 PAYLOAD=$(jq -n -c \
   --arg session_key "$KEY" \
   --arg source "$SOURCE" \
@@ -70,8 +81,11 @@ PAYLOAD=$(jq -n -c \
   --arg reason "$REASON" \
   --argjson recall "$RECALL" \
   --argjson max_chars "${WATCHTOWER_RECALL_MAX_CHARS:-6000}" \
+  --argjson files "$FILES_JSON" \
+  --arg branch "$BRANCH" \
   '{session_key: $session_key, source: $source, project_slug: $project_slug, directory: $directory,
-    started_at: $started_at, reason: $reason, recall: $recall, max_chars: $max_chars}' 2>/dev/null)
+    started_at: $started_at, reason: $reason, recall: $recall, max_chars: $max_chars, files: $files}
+   + (if $branch == "" then {} else {branch: $branch} end)' 2>/dev/null)
 [ -n "$PAYLOAD" ] || exit 0
 
 if [ "$RECALL" = "false" ]; then

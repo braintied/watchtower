@@ -50,6 +50,13 @@ printf '%s' "$OUT" | jq -e '.hookSpecificOutput.hookEventName == "SessionStart" 
 grep '/webhooks/session-start"' "$TMP/requests.jsonl" | tail -1 | jq -e '.body.recall == true and (.body.session_key | startswith("claude:")) and .body.reason == "startup"' >/dev/null || fail "SessionStart payload"
 pass "SessionStart injects the brief and uses the Stop hook's session key"
 
+# --- SessionStart in a git repo sends the files being changed and the branch.
+REPO="$TMP/repo"; mkdir -p "$REPO/src" && git -C "$REPO" init -q -b feature/x && echo a > "$REPO/src/db.ts" && echo b > "$REPO/README.md"
+git -C "$REPO" -c user.email=t@t -c user.name=t add README.md && git -C "$REPO" -c user.email=t@t -c user.name=t commit -qm init && echo c >> "$REPO/README.md"
+jq -n -c --arg cwd "$REPO" '{session_id:"repo-session", cwd:$cwd, source:"startup"}' | bash "$ROOT/hooks/session-track.sh" >/dev/null
+grep '/webhooks/session-start"' "$TMP/requests.jsonl" | tail -1 | jq -e '(.body.files | index("README.md") != null and index("src/db.ts") != null) and .body.branch == "feature/x"' >/dev/null || fail "changed files not sent: $(grep '/webhooks/session-start"' "$TMP/requests.jsonl" | tail -1)"
+pass "SessionStart sends changed files and branch"
+
 # --- SessionStart with recall off prints nothing.
 OUT=$(jq -n -c --arg cwd "$TMP" '{session_id:"abc", cwd:$cwd}' | WATCHTOWER_RECALL=0 bash "$ROOT/hooks/session-track.sh")
 [ -z "$OUT" ] || fail "recall off printed: $OUT"

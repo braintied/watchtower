@@ -28,6 +28,9 @@ const SessionStartSchema = z.object({
   reason: z.string().max(32).optional(),
   recall: z.boolean().optional(),
   max_chars: z.number().int().min(200).max(9500).optional(),
+  /** Files changed in the working tree right now (git status). */
+  files: z.array(z.string().max(500)).max(200).optional(),
+  branch: z.string().max(200).optional(),
 });
 
 export async function handleSessionStartWebhook(c: Context): Promise<Response> {
@@ -55,7 +58,7 @@ export async function handleSessionStartWebhook(c: Context): Promise<Response> {
         source: body.source,
         project_slug: project,
         session_started_at: body.started_at,
-        metadata: { status: 'active', directory: body.directory, project_slug: project },
+        metadata: { status: 'active', directory: body.directory, project_slug: project, branch: body.branch },
       },
       { onConflict: 'session_key', ignoreDuplicates: true },
     );
@@ -67,7 +70,7 @@ export async function handleSessionStartWebhook(c: Context): Promise<Response> {
   let brief = '';
   if (body.recall === true) {
     try {
-      brief = await brain.brief({ project, reason: body.reason ?? 'startup', max_chars: body.max_chars });
+      brief = await brain.brief({ project, reason: body.reason ?? 'startup', max_chars: body.max_chars, files: body.files });
     } catch (err) {
       // No brief is better than a failed session start.
       logger.warn({ error: err instanceof Error ? err.message : String(err) }, '[Watchtower/SessionStart] Recall failed');

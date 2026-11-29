@@ -32,13 +32,13 @@ pass "ingest from two tools"
 STATS=$(get "/api/stats?project=$P")
 printf '%s' "$STATS" | jq -e '.sessions == 2 and .resolved_errors == 1 and .open_errors == 0 and .corrections == 1' >/dev/null || fail "stats: $STATS"
 LESSONS=$(get "/api/lessons?project=$P")
-printf '%s' "$LESSONS" | jq -e '[.lessons[] | select(.kind == "error")] | length == 1 and .[0].session_count == 2 and .[0].status == "resolved"' >/dev/null || fail "error grouping across tools: $LESSONS"
-printf '%s' "$LESSONS" | jq -e '[.lessons[] | select(.kind == "error")][0].attempted | test("timeout 30000")' >/dev/null || fail "attempt kept"
+printf '%s' "$LESSONS" | jq -e '[.lessons[] | select(.kind == "error" and .scope == "project")] | length == 1 and .[0].session_count == 2 and .[0].status == "resolved"' >/dev/null || fail "error grouping across tools: $LESSONS"
+printf '%s' "$LESSONS" | jq -e '[.lessons[] | select(.kind == "error" and .scope == "project")][0].attempted | test("timeout 30000")' >/dev/null || fail "attempt kept"
 pass "one error grouped across Claude Code and Codex, resolved by the later session, attempt kept"
 
 S3=$(jq -n -c --arg p "$P" '{session_key: ("claude:" + $p + "-3"), source: "claude_code", project_slug: $p, metadata: {raw_content: "[tool_error:Bash] TimeoutError: page.waitForSelector: Timeout 30000ms exceeded.\n    at /x/tests/auth.spec.ts:42:7\n[assistant] Looking into it."}}')
 post /webhooks/session "$S3" >/dev/null
-get "/api/lessons?project=$P" | jq -e '[.lessons[] | select(.kind == "error")][0] | .regressed == true and .status == "open" and (.resolution | test("feature-flag"))' >/dev/null || fail "regression"
+get "/api/lessons?project=$P" | jq -e '[.lessons[] | select(.kind == "error" and .scope == "project")][0] | .regressed == true and .status == "open" and (.resolution | test("feature-flag"))' >/dev/null || fail "regression"
 pass "a solved error that returns is flagged REGRESSED and keeps its fix"
 
 BRIEF=$(get "/api/brief?project=$P")
@@ -158,5 +158,33 @@ if [ -f "$ROOT/dist/cli.mjs" ]; then
 else
   echo "skip - CLI tests (run npm run build first)"
 fi
+
+# ─── intelligence: toolchain lessons, file-aware recall, digest ──────────────
+# Letters only: digits would normalize to <n> and merge runs into one signature.
+U=$(head -c 4000 /dev/urandom | LC_ALL=C tr -dc 'g-z'); U=${U:0:10}   # no early-closing pipe under pipefail
+ZERR="[tool_error:Bash] Error: Cannot find module 'left-pad-$U'\n    at /repo/src/index.js:1:1\n[tool:Bash] npm i left-pad-$U\n[tool:Bash] node src/index.js\n[assistant] Works now."
+for n in 1 2 3; do
+  post /webhooks/session "$(jq -n -c --arg p "$P-tc$n" --arg raw "$(printf '[tool:Bash] node src/index.js\n%b' "$ZERR")" '{session_key: ("claude:" + $p), source: "claude_code", project_slug: $p, metadata: {raw_content: $raw}}')" >/dev/null
+done
+TC=$(get "/api/recall?project=$P-fresh")
+printf '%s' "$TC" | jq -e --arg p "$P" '[.lessons[] | select(.scope == "toolchain" and .project_count == 3 and (.title | contains("left-pad-'"$U"'")))] | length == 1' >/dev/null || fail "toolchain lesson: $TC"
+get "/api/brief?project=$P-fresh" | grep -q "seen in 3+ projects" || fail "toolchain lesson not in a fresh project's brief"
+get "/api/recall?project=$P-tc1" | jq -e --arg u "$U" '[.lessons[] | select(.scope == "toolchain" and (.title | contains($u)))] | length == 0' >/dev/null || fail "a project got its own error back as toolchain"
+pass "an error seen in 3 projects reaches a 4th project's brief, once, as toolchain knowledge"
+
+FA=$(jq -n -c --arg p "$P-files" '{session_key: ("claude:" + $p), source: "claude_code", project_slug: $p, metadata: {raw_content: "[tool_error:Bash] TypeError: alpha broke\n    at /r/src/alpha.ts:1:1\n[tool_error:Bash] RangeError: beta broke badly\n    at /r/src/beta.ts:2:2\n[tool_error:Bash] RangeError: beta broke badly\n    at /r/src/beta.ts:2:2"}}')
+post /webhooks/session "$FA" >/dev/null
+get "/api/recall?project=$P-files" | jq -e '[.lessons[] | select(.scope == "project")][0].title | test("beta")' >/dev/null || fail "baseline order"
+get "/api/recall?project=$P-files&files=src/alpha.ts" | jq -e '[.lessons[] | select(.scope == "project")][0] | (.title | test("alpha")) and .file_match == true' >/dev/null || fail "file-aware recall did not boost alpha"
+post /webhooks/session-start "$(jq -n -c --arg p "$P-files" '{session_key: ("claude:" + $p + "-s"), project_slug: $p, started_at: "2026-11-29T10:00:00Z", recall: true, files: ["src/alpha.ts"]}')" | jq -e '.brief | test("which you are changing")' >/dev/null || fail "brief does not flag the file"
+pass "lessons about the files being changed rank first, and the brief says so"
+
+DG=$(get "/api/digest?days=7")
+printf '%s' "$DG" | jq -e '.sessions > 0 and (.solved | length) > 0 and (.toolchain | length) > 0 and (.turns | length) > 0' >/dev/null || fail "digest: $DG"
+curl -sS -f "${AUTH[@]}" "$B/api/digest?days=7&format=markdown" | grep -q "## Watchtower digest" || fail "digest markdown"
+DM=$(curl -sS "${AUTH[@]}" -X POST "$B/mcp" -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' -H 'MCP-Protocol-Version: 2025-11-25' -d '{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"digest","arguments":{"days":7}}}' | sed -n 's/^data: //p')
+printf '%s' "$DM" | jq -e '.result.content[0].text | test("Solved")' >/dev/null || fail "mcp digest: $DM"
+if [ -f "$ROOT/dist/cli.mjs" ]; then node "$ROOT/dist/cli.mjs" digest --days 7 | grep -q "### Solved" || fail "cli digest"; fi
+pass "digest via API, MCP and CLI"
 
 echo "all integration tests passed ($P)"

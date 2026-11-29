@@ -33,7 +33,11 @@ if [ -x "$HOOK_LIB/project-slug.sh" ]; then
   [ -n "$RESOLVED" ] && PROJECT_SLUG="$RESOLVED"
 fi
 
+# Files the prompt names ("fix auth.spec.ts") rank their lessons first.
+FILES=$(printf '%s' "${PROMPT:0:4000}" | grep -oE '[A-Za-z0-9_@./-]+\.(tsx?|jsx?|mjs|py|rs|go|java|rb|php|cs|swift|sql|sh|json|ya?ml|toml|vue|css|md)\b' 2>/dev/null | head -20 | paste -sd, - 2>/dev/null)
+
 BRIEF=$(watchtower_curl -G "$BASE/api/brief" \
+  --data-urlencode "files=${FILES}" \
   --data-urlencode "project=$PROJECT_SLUG" \
   --data-urlencode "q=${PROMPT:0:2000}" \
   --data-urlencode "reason=prompt" \
