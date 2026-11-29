@@ -15,6 +15,7 @@ fromjson?
 | {
     type,
     timestamp,
+    model: (if .type == "assistant" then (.message.model // null) else null end),
     message: {
       content: (
         .message.content

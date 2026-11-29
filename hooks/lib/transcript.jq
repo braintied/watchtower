@@ -56,9 +56,11 @@ def head_tail($max):
       end
   ] as $lines
 | [ $entries[] | .timestamp | select(type == "string") ] as $ts
+| [ $entries[] | .model | select(type == "string" and . != "" and . != "<synthetic>") ] as $models
 | {
     message_count: ([ $lines[] | select(startswith("[user]") or startswith("[assistant]")) ] | length),
     raw_content: ($lines | join("\n") | head_tail($max)),
+    model: ($models | last),
     started_at: ($ts | min),
     ended_at: ($ts | max),
     tools_used: ([ $calls[] | .name ] | unique),

@@ -12,7 +12,7 @@
 
 import { Hono, type Context } from 'hono';
 import { z } from 'zod';
-import { brain, InvalidLessonError, LessonPatchSchema, NewLessonSchema, NotFoundError, TurnSearchSchema } from '../brain/service.js';
+import { brain, InvalidLessonError, LessonPatchSchema, NewLessonSchema, NotFoundError, ProfileInputSchema, TurnSearchSchema } from '../brain/service.js';
 import { TURN_CATEGORIES } from '../brain/classify.js';
 import { renderBrief } from '../brain/brief.js';
 import { renderDigest } from '../brain/digest.js';
@@ -89,6 +89,9 @@ export function brainRoutes(): Hono {
         limit: intParam(c, 'limit', 1, 50),
         files: filesParam(c),
         known_rule_ids: param(c, 'rule_ids')?.split(',').filter((x) => /^[0-9a-f]{8}$/.test(x)),
+        session_key: param(c, 'session_key'),
+        model: param(c, 'model'),
+        harness: param(c, 'harness'),
       });
       return c.text(md, 200, { 'Content-Type': 'text/markdown; charset=utf-8' });
     } catch (err) {
@@ -192,6 +195,34 @@ export function brainRoutes(): Hono {
     try {
       const target = param(c, 'target') === 'cursor' ? 'cursor' : 'markdown';
       return c.text(await brain.rules(param(c, 'project'), target), 200, { 'Content-Type': 'text/markdown; charset=utf-8' });
+    } catch (err) {
+      return fail(c, err);
+    }
+  });
+
+  api.get('/gating', async (c) => {
+    try {
+      return c.json(await brain.gatingReport(intParam(c, 'days', 1, 3650) ?? 90));
+    } catch (err) {
+      return fail(c, err);
+    }
+  });
+
+  api.get('/gating/profiles', async (c) => {
+    try {
+      return c.json({ profiles: await brain.profiles() });
+    } catch (err) {
+      return fail(c, err);
+    }
+  });
+
+  // Setting a profile changes what every agent is shown: a human decision.
+  // There is deliberately no MCP tool for it.
+  api.put('/gating/profiles', async (c) => {
+    const parsed = ProfileInputSchema.safeParse(await readJson(c));
+    if (!parsed.success) return c.json({ error: 'Validation failed', issues: z.treeifyError(parsed.error) }, 400);
+    try {
+      return c.json(await brain.setProfile(parsed.data));
     } catch (err) {
       return fail(c, err);
     }

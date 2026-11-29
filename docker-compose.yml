@@ -107,6 +107,10 @@ services:
       WATCHTOWER_EMBED_BASE_URL: ${WATCHTOWER_EMBED_BASE_URL:-}
       WATCHTOWER_EMBED_API_KEY: ${WATCHTOWER_EMBED_API_KEY:-}
       WATCHTOWER_ANALYZE_DEBOUNCE: ${WATCHTOWER_ANALYZE_DEBOUNCE:-}
+      # Per-model gating: share of sessions in which a piloted lesson class is
+      # withheld to measure whether it helps (default 0.15). GATING=off shows all.
+      WATCHTOWER_HOLDOUT: ${WATCHTOWER_HOLDOUT:-}
+      WATCHTOWER_GATING: ${WATCHTOWER_GATING:-}
       # Turns: everything said, labelled. 0 turns it off; EXCLUDE skips labels.
       WATCHTOWER_RECORD_TURNS: ${WATCHTOWER_RECORD_TURNS:-}
       WATCHTOWER_RECORD_AGENT_TURNS: ${WATCHTOWER_RECORD_AGENT_TURNS:-}

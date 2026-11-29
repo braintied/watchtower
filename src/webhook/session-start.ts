@@ -33,6 +33,8 @@ const SessionStartSchema = z.object({
   branch: z.string().max(200).optional(),
   /** `[wt:…]` ids already present in the repo's rules files. */
   rule_ids: z.array(z.string().regex(/^[0-9a-f]{8}$/)).max(500).optional(),
+  /** The model the session runs, when the harness reports it (Claude Code's SessionStart does). */
+  model: z.string().max(200).optional(),
 });
 
 export async function handleSessionStartWebhook(c: Context): Promise<Response> {
@@ -60,6 +62,7 @@ export async function handleSessionStartWebhook(c: Context): Promise<Response> {
         source: body.source,
         project_slug: project,
         session_started_at: body.started_at,
+        model: body.model ?? null,
         metadata: { status: 'active', directory: body.directory, project_slug: project, branch: body.branch },
       },
       { onConflict: 'session_key', ignoreDuplicates: true },
@@ -69,16 +72,30 @@ export async function handleSessionStartWebhook(c: Context): Promise<Response> {
     }
   })();
 
+  // The row must exist before the brief, so its injections can be logged against it.
+  await record;
+  if (body.model !== undefined) {
+    // A resumed session can change model; the latest one is what is being measured.
+    await queryWatchtower('coding_sessions').update({ model: body.model }).eq('session_key', body.session_key);
+  }
+
   let brief = '';
   if (body.recall === true) {
     try {
-      brief = await brain.brief({ project, reason: body.reason ?? 'startup', max_chars: body.max_chars, files: body.files, known_rule_ids: body.rule_ids });
+      brief = await brain.brief({
+        project,
+        reason: body.reason ?? 'startup',
+        max_chars: body.max_chars,
+        files: body.files,
+        known_rule_ids: body.rule_ids,
+        session_key: body.session_key,
+        model: body.model ?? null,
+        harness: body.source,
+      });
     } catch (err) {
       // No brief is better than a failed session start.
       logger.warn({ error: err instanceof Error ? err.message : String(err) }, '[Watchtower/SessionStart] Recall failed');
     }
   }
-  await record;
-
   return c.json({ status: 'ok', session_key: body.session_key, brief });
 }

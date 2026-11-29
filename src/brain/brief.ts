@@ -177,36 +177,55 @@ export interface BriefOptions {
  * The brief. Empty string when there is nothing worth saying, so the
  * hook prints nothing and costs the agent no context.
  */
-export function renderBrief(allLessons: RecalledLesson[], sessions: RecalledSession[], opts: BriefOptions): string {
+export interface BriefRender {
+  text: string;
+  /** Ids of the lessons that made it into the text, with how much room each took. */
+  rendered: Array<{ id: string; chars: number }>;
+}
+
+/** One-line pointer: the lesson exists; detail is a recall away. */
+export function formatPointer(l: RecalledLesson): string {
+  const kind = l.kind === 'correction' ? 'the human asked' : l.kind === 'dead_end' ? 'did not work' : l.kind === 'error' ? (l.status === 'resolved' ? 'solved error' : 'error') : 'note';
+  return `- ${oneLine(l.title, 140)} (${kind}, ${l.session_count} session${l.session_count === 1 ? '' : 's'}) [wt:${l.id.replace(/-/g, '').slice(0, 8)}]`;
+}
+
+/**
+ * The brief. Empty text when there is nothing worth saying, so the hook
+ * prints nothing and costs the agent no context.
+ */
+export function renderBriefDetailed(allLessons: Array<RecalledLesson & { presentation?: 'full' | 'index' }>, sessions: RecalledSession[], opts: BriefOptions): BriefRender {
   const now = opts.now ?? new Date();
   const known = new Set(opts.knownRuleIds ?? []);
   const lessons = known.size === 0 ? allLessons : allLessons.filter((l) => !known.has(l.id.replace(/-/g, '').slice(0, 8)));
   const budget = Math.min(opts.maxChars ?? DEFAULT_BRIEF_CHARS, MAX_BRIEF_CHARS);
-  if (lessons.length === 0 && sessions.length === 0) return '';
+  if (lessons.length === 0 && sessions.length === 0) return { text: '', rendered: [] };
 
   const scope = opts.project !== null ? `\`${opts.project}\`` : 'this machine';
   const header =
     opts.reason === 'prompt' || opts.reason === 'query'
       ? `## Watchtower: past sessions on ${scope} relevant to this request`
       : `## Watchtower: what past sessions on ${scope} learned`;
+  const anyIndex = lessons.some((l) => l.presentation === 'index');
   const footer =
     '_From Watchtower (your own session history). Weigh it against the code as it is now; it can be stale. ' +
+    (anyIndex ? 'Lines ending in [wt:…] are pointers: the `watchtower` recall tool returns the detail. ' : '') +
     'The `watchtower` MCP tools can search further or mark a lesson wrong._';
 
-  const unique = dedupeLessons(lessons);
+  const unique = dedupeLessons(lessons) as Array<RecalledLesson & { presentation?: 'full' | 'index' }>;
+  const line = (l: RecalledLesson & { presentation?: 'full' | 'index' }) => (l.presentation === 'index' ? formatPointer(l) : formatLesson(l, now));
   const corrections = unique.filter((l) => l.kind === 'correction');
   const problems = unique.filter((l) => l.kind !== 'correction');
 
-  const sections: Array<{ heading: string; lines: string[] }> = [];
-  if (corrections.length > 0) sections.push({ heading: '### Instructions from the human', lines: corrections.map((l) => formatLesson(l, now)) });
-  if (problems.length > 0) sections.push({ heading: '### Errors and attempts', lines: problems.map((l) => formatLesson(l, now)) });
+  const sections: Array<{ heading: string; lines: Array<{ text: string; id: string | null }> }> = [];
+  if (corrections.length > 0) sections.push({ heading: '### Instructions from the human', lines: corrections.map((l) => ({ text: line(l), id: l.id })) });
+  if (problems.length > 0) sections.push({ heading: '### Errors and attempts', lines: problems.map((l) => ({ text: line(l), id: l.id })) });
   if (sessions.length > 0) {
     sections.push({
       heading: '### Recent related sessions',
       lines: sessions.map((s) => {
         const title = s.title !== null && s.title !== '' ? oneLine(s.title, 120) : s.session_key;
         const summary = s.ai_summary !== null && s.ai_summary !== '' ? `: ${oneLine(s.ai_summary, 200)}` : '';
-        return `- ${title} (${s.source}, ${ago(s.session_started_at ?? s.created_at, now)})${summary}`;
+        return { text: `- ${title} (${s.source}, ${ago(s.session_started_at ?? s.created_at, now)})${summary}`, id: null };
       }),
     });
   }
@@ -214,20 +233,26 @@ export function renderBrief(allLessons: RecalledLesson[], sessions: RecalledSess
   // Fill within budget, keeping each section's heading only if a line fits.
   let used = header.length + footer.length + 4;
   const out: string[] = [header];
+  const rendered: Array<{ id: string; chars: number }> = [];
   for (const section of sections) {
     const kept: string[] = [];
     let cost = section.heading.length + 2;
-    for (const line of section.lines) {
-      if (used + cost + line.length + 1 > budget) break;
-      kept.push(line);
-      cost += line.length + 1;
+    for (const l of section.lines) {
+      if (used + cost + l.text.length + 1 > budget) break;
+      kept.push(l.text);
+      cost += l.text.length + 1;
+      if (l.id !== null) rendered.push({ id: l.id, chars: l.text.length });
     }
     if (kept.length > 0) {
       out.push('', section.heading, ...kept);
       used += cost;
     }
   }
-  if (out.length === 1) return '';
+  if (out.length === 1) return { text: '', rendered: [] };
   out.push('', footer);
-  return stripInvisible(out.join('\n'));
+  return { text: stripInvisible(out.join('\n')), rendered };
+}
+
+export function renderBrief(allLessons: Array<RecalledLesson & { presentation?: 'full' | 'index' }>, sessions: RecalledSession[], opts: BriefOptions): string {
+  return renderBriefDetailed(allLessons, sessions, opts).text;
 }

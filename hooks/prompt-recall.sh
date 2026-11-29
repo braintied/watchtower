@@ -13,6 +13,7 @@ INPUT=$(cat)
 command -v jq >/dev/null 2>&1 || exit 0
 
 PROMPT=$(printf '%s' "$INPUT" | jq -r '.prompt // ""' 2>/dev/null)
+SESSION_ID=$(printf '%s' "$INPUT" | jq -r '.session_id // .sessionId // ""' 2>/dev/null)
 DIRECTORY=$(printf '%s' "$INPUT" | jq -r '.cwd // ""' 2>/dev/null)
 [ -n "$DIRECTORY" ] || DIRECTORY=$(pwd)
 # Short prompts ("yes", "go on") carry no signal worth a lookup.
@@ -24,6 +25,8 @@ HOOK_LIB="$(cd "$(dirname "$0")" && pwd)/lib"
 . "$HOOK_LIB/refuse-hosted.sh"
 # shellcheck source=lib/http.sh
 . "$HOOK_LIB/http.sh"
+# shellcheck source=lib/session-key.sh
+[ -f "$HOOK_LIB/session-key.sh" ] && . "$HOOK_LIB/session-key.sh" && watchtower_resolve_session_key || true
 BASE=$(watchtower_base_url)
 watchtower_is_braintied_production "$BASE" && exit 0
 
@@ -38,6 +41,7 @@ FILES=$(printf '%s' "${PROMPT:0:4000}" | grep -oE '[A-Za-z0-9_@./-]+\.(tsx?|jsx?
 
 BRIEF=$(watchtower_curl -G "$BASE/api/brief" \
   --data-urlencode "files=${FILES}" \
+  --data-urlencode "session_key=${SESSION_KEY:-}" \
   --data-urlencode "project=$PROJECT_SLUG" \
   --data-urlencode "q=${PROMPT:0:2000}" \
   --data-urlencode "reason=prompt" \

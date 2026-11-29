@@ -46,6 +46,10 @@ jobs:
       - name: Build the CLI (exercised by the integration test)
         run: npm ci && npm run build
       - name: Start the stack
+        # Holdout 0 so the checks see every lesson; the gating test opts its
+        # own model into a pilot.
+        env:
+          WATCHTOWER_HOLDOUT: '0'
         run: docker compose up --build -d --wait --wait-timeout 180 db rest watchtower
       - name: Migrations are idempotent
         run: docker compose run --rm migrate | tee /dev/stderr | grep -q "0 applied"

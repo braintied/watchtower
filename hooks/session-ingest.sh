@@ -51,7 +51,11 @@ if [ -x "$HOOK_LIB/project-slug.sh" ]; then
   [ -n "$RESOLVED" ] && PROJECT_SLUG="$RESOLVED"
 fi
 CWD_IS_REPO=false
-git -C "$DIRECTORY" rev-parse --is-inside-work-tree >/dev/null 2>&1 && CWD_IS_REPO=true
+GIT_HEAD=""
+if git -C "$DIRECTORY" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  CWD_IS_REPO=true
+  GIT_HEAD=$(git -C "$DIRECTORY" rev-parse HEAD 2>/dev/null || true)
+fi
 
 SOURCE="${WATCHTOWER_SOURCE_COLUMN:-claude_code}"
 KEY="${SESSION_KEY:-claude:${SESSION_ID}}"
@@ -104,6 +108,7 @@ PAYLOAD=$(printf '%s' "$EXTRACTED" | jq -c \
   --arg cwd "$DIRECTORY" \
   --argjson cwd_is_repo "$CWD_IS_REPO" \
   --arg transcript_path "$TRANSCRIPT" \
+  --arg git_head "$GIT_HEAD" \
   '{
     session_key: $session_key,
     source: $source,
@@ -120,6 +125,8 @@ PAYLOAD=$(printf '%s' "$EXTRACTED" | jq -c \
     }
   }
   + (if .started_at then { session_started_at: .started_at } else {} end)
+  + (if .model then { model: .model } else {} end)
+  + (if $git_head != "" then { git_head: $git_head } else {} end)
   + (if .ended_at then { session_ended_at: .ended_at } else {} end)' 2>/dev/null)
 
 if [ -n "$PAYLOAD" ]; then

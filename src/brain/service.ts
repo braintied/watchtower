@@ -11,7 +11,8 @@ import { queryWatchtower, rpcWatchtower } from '../lib/db.js';
 import { logger } from '../lib/logger.js';
 import { redactSecrets } from '../lib/redact.js';
 import { getEmbedder, toPgVector } from '../providers/embed.js';
-import { renderBrief, type RecalledLesson, type RecalledSession } from './brief.js';
+import { renderBrief, renderBriefDetailed, type RecalledLesson, type RecalledSession } from './brief.js';
+import { briefBudget, decide, planGate, LESSON_CLASSES, type Decision, type InjectionRecord, type Profile, type ReportRow } from './gating.js';
 import type { LessonCandidate } from './extract.js';
 import { fingerprintText } from './fingerprint.js';
 import { toTsQuery } from './query.js';
@@ -94,7 +95,7 @@ export interface RecallResult {
 
 export interface BrainApi {
   recall(input: RecallInput): Promise<RecallResult>;
-  brief(input: RecallInput & { reason?: string; max_chars?: number; known_rule_ids?: string[] }): Promise<string>;
+  brief(input: RecallInput & { reason?: string; max_chars?: number; known_rule_ids?: string[]; session_key?: string | null; model?: string | null; harness?: string | null }): Promise<string>;
   addLesson(input: NewLesson): Promise<{ id: string }>;
   updateLesson(id: string, patch: LessonPatch): Promise<{ id: string; status: string }>;
   getSession(key: string): Promise<Record<string, unknown> | null>;
@@ -104,6 +105,9 @@ export interface BrainApi {
   relabelTurn(id: string, category: (typeof TURN_CATEGORIES)[number]): Promise<{ id: string; category: string }>;
   forgetSession(key: string): Promise<Record<string, unknown>>;
   rules(project: string | null, target: 'markdown' | 'cursor'): Promise<string>;
+  profiles(): Promise<Profile[]>;
+  setProfile(p: ProfileInput): Promise<Profile>;
+  gatingReport(days: number): Promise<{ days: number; rows: ReportRow[]; decisions: Decision[]; profiles: Profile[] }>;
   digest(project: string | null, days: number): Promise<Digest>;
 }
 
@@ -215,7 +219,51 @@ export const brain: BrainApi = {
       // the prompt, so most prompts inject nothing.
       lessons = lessons.filter((l) => sharedTerms(input.query ?? '', [l.title, l.error_type, l.attempted, l.resolution].join(' ')) >= 2);
     }
-    return renderBrief(lessons, res.sessions, { project: res.project, reason, maxChars: input.max_chars, knownRuleIds: input.known_rule_ids });
+    const opts = { project: res.project, reason, knownRuleIds: input.known_rule_ids };
+    if ((input.model === undefined || input.model === null) && input.session_key !== undefined && input.session_key !== null) {
+      // Hooks that do not know the model (per-prompt recall) get the one the session started with.
+      const { data } = await queryWatchtower('coding_sessions').select('model, source').eq('session_key', input.session_key).maybeSingle();
+      const row = data as { model: string | null; source: string } | null;
+      input = { ...input, model: row?.model ?? null, harness: input.harness ?? row?.source ?? null };
+    }
+    // Per-model gating: which classes to show, as full lines or pointers,
+    // and which to withhold in this session's randomised control arm.
+    const profiles = await loadProfiles();
+    const plan = planGate(lessons, { sessionKey: input.session_key ?? null, model: input.model ?? null, harness: input.harness ?? null }, profiles);
+    const budget = Math.min(input.max_chars ?? 9500, briefBudget(input.model));
+    // What would the brief hold if nothing were withheld? The control arm
+    // logs only those lessons, so both arms are counted the same way.
+    const wouldRender = new Set(renderBriefDetailed(lessons, res.sessions, { ...opts, maxChars: budget }).rendered.map((r) => r.id));
+    const actual = renderBriefDetailed(plan.shown, res.sessions, { ...opts, maxChars: budget });
+    if (input.session_key !== undefined && input.session_key !== null) {
+      const chars = new Map(actual.rendered.map((r) => [r.id, r.chars]));
+      await logInjections(input.session_key, res.project, input.model ?? null, input.harness ?? null, reason === 'prompt' ? 'prompt' : 'brief',
+        plan.records.map((r) => {
+          const ids = r.arm === 'on' ? r.lesson_ids.filter((id) => chars.has(id)) : r.lesson_ids.filter((id) => wouldRender.has(id));
+          return { ...r, lesson_ids: ids, chars: ids.reduce((n, id) => n + (chars.get(id) ?? 0), 0) };
+        }),
+      ).catch((err) => logger.warn({ error: err instanceof Error ? err.message : String(err) }, '[Watchtower/Brain] Could not log injections'));
+    }
+    return actual.text;
+  },
+
+  async profiles() {
+    return loadProfiles(true);
+  },
+
+  async setProfile(p) {
+    const row = { ...p, holdout: p.holdout ?? 0.15, presentation: p.presentation ?? 'full', decided_by: 'human', updated_at: new Date().toISOString() };
+    const { error } = await queryWatchtower('model_profiles').upsert(row, { onConflict: 'lesson_class,model,harness' });
+    if (error !== null) throw new Error(`set profile failed: ${error.message}`);
+    profileCache = null;
+    return row as Profile;
+  },
+
+  async gatingReport(days) {
+    const { data, error } = await rpcWatchtower('gating_report', { p_days: days });
+    if (error !== null) throw new Error(`gating_report failed: ${error.message}`);
+    const rows = (data ?? []) as ReportRow[];
+    return { days, rows, decisions: decide(rows), profiles: await loadProfiles(true) };
   },
 
   async addLesson(input) {
@@ -359,6 +407,46 @@ export const brain: BrainApi = {
     return renderRules(res.lessons, { project, target });
   },
 };
+
+export const ProfileInputSchema = z.object({
+  lesson_class: z.enum([...LESSON_CLASSES, '*'] as [string, ...string[]]),
+  model: z.string().min(1).max(200),
+  harness: z.string().min(1).max(100),
+  state: z.enum(['pilot', 'on', 'index_only', 'off']),
+  presentation: z.enum(['full', 'index']).optional(),
+  holdout: z.number().min(0).max(0.5).optional(),
+  note: z.string().max(500).optional(),
+});
+export type ProfileInput = z.infer<typeof ProfileInputSchema>;
+
+let profileCache: { at: number; rows: Profile[] } | null = null;
+
+async function loadProfiles(fresh = false): Promise<Profile[]> {
+  if (!fresh && profileCache !== null && Date.now() - profileCache.at < 30_000) return profileCache.rows;
+  const { data, error } = await queryWatchtower('model_profiles').select('lesson_class, model, harness, state, presentation, holdout');
+  if (error !== null) throw new Error(`load profiles failed: ${error.message}`);
+  profileCache = { at: Date.now(), rows: (data ?? []) as Profile[] };
+  return profileCache.rows;
+}
+
+/** Append to the injection log. Ids and counts only, never lesson text. */
+async function logInjections(
+  sessionKey: string,
+  project: string | null,
+  model: string | null,
+  harness: string | null,
+  channel: string,
+  records: Array<InjectionRecord & { chars: number }>,
+): Promise<void> {
+  const rows = records.filter((r) => r.lesson_ids.length > 0);
+  if (rows.length === 0) return;
+  const { data } = await queryWatchtower('coding_sessions').select('id').eq('session_key', sessionKey).maybeSingle();
+  const sessionId = (data as { id: string } | null)?.id ?? null;
+  const { error } = await queryWatchtower('injections').insert(
+    rows.map((r) => ({ session_id: sessionId, session_key: sessionKey, project_slug: project, model, harness, channel, arm: r.arm, lesson_class: r.lesson_class, presentation: r.presentation, lesson_ids: r.lesson_ids, chars: r.chars })),
+  );
+  if (error !== null) throw new Error(error.message);
+}
 
 export class NotFoundError extends Error {}
 export class InvalidLessonError extends Error {}

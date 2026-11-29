@@ -22,6 +22,8 @@ if command -v jq >/dev/null 2>&1; then
   SESSION_ID=$(printf '%s' "$INPUT" | jq -r '.sessionId // .session_id // ""' 2>/dev/null)
   DIRECTORY=$(printf '%s' "$INPUT" | jq -r '.cwd // .directory // ""' 2>/dev/null)
   REASON=$(printf '%s' "$INPUT" | jq -r '.source // "startup"' 2>/dev/null)
+  # The model this session runs, when the harness says (it can be absent).
+  MODEL=$(printf '%s' "$INPUT" | jq -r '.model | if type == "object" then (.id // .name // "") elif type == "string" then . else "" end' 2>/dev/null)
 fi
 [ -n "$DIRECTORY" ] || DIRECTORY=$(pwd)
 
@@ -98,9 +100,11 @@ PAYLOAD=$(jq -n -c \
   --argjson files "$FILES_JSON" \
   --argjson rule_ids "$RULE_IDS_JSON" \
   --arg branch "$BRANCH" \
+  --arg model "${MODEL:-}" \
   '{session_key: $session_key, source: $source, project_slug: $project_slug, directory: $directory,
     started_at: $started_at, reason: $reason, recall: $recall, max_chars: $max_chars, files: $files, rule_ids: $rule_ids}
-   + (if $branch == "" then {} else {branch: $branch} end)' 2>/dev/null)
+   + (if $branch == "" then {} else {branch: $branch} end)
+   + (if $model == "" then {} else {model: $model} end)' 2>/dev/null)
 [ -n "$PAYLOAD" ] || exit 0
 
 if [ "$RECALL" = "false" ]; then

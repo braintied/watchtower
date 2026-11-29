@@ -45,6 +45,8 @@ const SessionWebhookSchema = z.object({
   session_ended_at: z.string().optional(),
   cwd: z.string().optional(),
   cwd_is_repo: z.boolean().optional(),
+  model: z.string().max(200).optional(),
+  git_head: z.string().regex(/^[0-9a-f]{7,64}$/).optional(),
 });
 
 // =============================================================================
@@ -197,6 +199,8 @@ export async function handleSessionWebhook(c: Context): Promise<Response> {
   }
 
   if (body.cwd !== undefined) sessionMetadata.cwd = body.cwd;
+  if (body.model !== undefined) insertPayload.model = body.model;
+  if (body.git_head !== undefined) insertPayload.git_head = body.git_head;
   // Omitted means unknown. Never default it to false.
   if (body.cwd_is_repo !== undefined) sessionMetadata.cwd_is_repo = body.cwd_is_repo;
   if (projectSlug !== null) {

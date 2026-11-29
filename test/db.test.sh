@@ -205,4 +205,47 @@ printf '%s' "$DM" | jq -e '.result.content[0].text | test("Solved")' >/dev/null 
 if [ -f "$ROOT/dist/cli.mjs" ]; then node "$ROOT/dist/cli.mjs" digest --days 7 | grep -q "### Solved" || fail "cli digest"; fi
 pass "digest via API, MCP and CLI"
 
+# ─── per-model gating and measurement ────────────────────────────────────────
+G="$P-gate"; M="test-model-$(head -c 4000 /dev/urandom | LC_ALL=C tr -dc 'a-z' | cut -c1-8)"
+GERR="[tool:Bash] make build\n[tool_error:Bash] Error: gate widget exploded in builder\n    at /r/src/widget.ts:1:1"
+post /webhooks/session "$(jq -n -c --arg p "$G" --arg raw "$(printf '%b' "$GERR")" '{session_key: ("claude:" + $p + "-seed"), source: "claude_code", project_slug: $p, metadata: {raw_content: $raw}}')" >/dev/null
+# The server under test runs with WATCHTOWER_HOLDOUT=0 so the other checks
+# see every lesson; this test opts its own model into a 30% pilot.
+curl -sS -f "${AUTH[@]}" -X PUT "$B/api/gating/profiles" -H 'Content-Type: application/json' -d "$(jq -n -c --arg m "$M" '{lesson_class: "repo_error", model: $m, harness: "*", state: "pilot", holdout: 0.3}')" >/dev/null
+sleep 31   # profiles are cached for 30 s
+SHOWN=0
+for i in $(seq 1 40); do
+  K="claude:$G-$i"
+  B1=$(post /webhooks/session-start "$(jq -n -c --arg k "$K" --arg p "$G" --arg m "$M" '{session_key: $k, project_slug: $p, started_at: "2026-11-29T10:00:00Z", recall: true, model: $m}')" | jq -r '.brief')
+  if printf '%s' "$B1" | grep -q "gate widget exploded"; then SHOWN=$((SHOWN + 1)); fi
+  # Every third session hits the error again.
+  if [ $((i % 3)) -eq 0 ]; then
+    post /webhooks/session "$(jq -n -c --arg k "$K" --arg p "$G" --arg m "$M" --arg raw "$(printf '%b' "$GERR")" '{session_key: $k, source: "claude_code", project_slug: $p, model: $m, metadata: {raw_content: $raw}}')" >/dev/null
+  fi
+done
+[ "$SHOWN" -gt 15 ] && [ "$SHOWN" -lt 40 ] || fail "holdout: lesson shown in $SHOWN of 40 sessions (expected most, not all)"
+REP=$(get "/api/gating?days=1")
+printf '%s' "$REP" | jq -e --arg m "$M" '[.rows[] | select(.model == $m and .lesson_class == "repo_error")] | (map(.arm) | sort) == ["off", "on"]' >/dev/null || fail "gating report arms: $(printf '%s' "$REP" | jq -c --arg m "$M" '[.rows[] | select(.model == $m)]')"
+printf '%s' "$REP" | jq -e --arg m "$M" '[.rows[] | select(.model == $m)] | (map(.lessons_recurred) | add) > 0' >/dev/null || fail "recurrence not attributed"
+printf '%s' "$REP" | jq -e --arg m "$M" '[.decisions[] | select(.model == $m)][0].reason | test("not enough data|inconclusive|recurs|benefit")' >/dev/null || fail "decision missing"
+pass "holdout withholds in a randomised share of sessions; both arms and recurrences reach the report"
+
+curl -sS -f "${AUTH[@]}" -X PUT "$B/api/gating/profiles" -H 'Content-Type: application/json' -d "$(jq -n -c --arg m "$M" '{lesson_class: "repo_error", model: $m, harness: "*", state: "index_only", presentation: "index", holdout: 0}')" >/dev/null
+sleep 31   # profiles are cached for 30 s
+B2=$(post /webhooks/session-start "$(jq -n -c --arg p "$G" --arg m "$M" '{session_key: ("claude:" + $p + "-idx"), project_slug: $p, started_at: "2026-11-29T10:00:00Z", recall: true, model: $m}')" | jq -r '.brief')
+printf '%s' "$B2" | grep -qE 'gate widget exploded.*\(error, [0-9]+ sessions?\) \[wt:[0-9a-f]{8}\]' || fail "index_only did not produce a pointer: $B2"
+curl -sS -f "${AUTH[@]}" -X PUT "$B/api/gating/profiles" -H 'Content-Type: application/json' -d "$(jq -n -c --arg m "$M" '{lesson_class: "repo_error", model: $m, harness: "*", state: "off"}')" >/dev/null
+sleep 31
+B3=$(post /webhooks/session-start "$(jq -n -c --arg p "$G" --arg m "$M" '{session_key: ("claude:" + $p + "-off"), project_slug: $p, started_at: "2026-11-29T10:00:00Z", recall: true, model: $m}')" | jq -r '.brief')
+printf '%s' "$B3" | grep -q "gate widget exploded" && fail "state off still injected the lesson"
+# Another model has no profile of its own; with the server's holdout at 0
+# it sees the lesson (a holdout would withhold it in some sessions).
+OTHER=0
+for j in 1 2 3 4 5; do
+  B4=$(post /webhooks/session-start "$(jq -n -c --arg p "$G" --arg j "$j" '{session_key: ("claude:" + $p + "-other-" + $j), project_slug: $p, started_at: "2026-11-29T10:00:00Z", recall: true, model: "claude-haiku-5-5"}')" | jq -r '.brief')
+  if printf '%s' "$B4" | grep -q "gate widget exploded"; then OTHER=$((OTHER + 1)); fi
+done
+[ "$OTHER" -ge 3 ] || fail "a profile for one model changed another model's brief ($OTHER of 5 shown)"
+pass "profiles change what each model is shown: pointers, off, and other models untouched"
+
 echo "all integration tests passed ($P)"

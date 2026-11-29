@@ -261,6 +261,49 @@ async function cmdDigest(a: Args): Promise<void> {
   process.stdout.write(has(a, 'json') ? `${JSON.stringify(d, null, 2)}\n` : `${renderDigest(d)}\n`);
 }
 
+async function cmdGating(a: Args): Promise<void> {
+  const api = httpBrain(BASE, TOKEN);
+  if (a._[1] === 'set') {
+    const [, , lessonClass, model, harness, state] = a._;
+    if (lessonClass === undefined || model === undefined || harness === undefined || state === undefined) {
+      die('usage: watchtower gating set CLASS MODEL HARNESS pilot|on|index_only|off [--presentation full|index] [--holdout 0.15]  (use * for any)');
+    }
+    const p = await api.setProfile({
+      lesson_class: lessonClass,
+      model,
+      harness,
+      state: state as 'pilot' | 'on' | 'index_only' | 'off',
+      presentation: flag(a, 'presentation') as 'full' | 'index' | undefined,
+      holdout: flag(a, 'holdout') !== undefined ? Number(flag(a, 'holdout')) : undefined,
+    });
+    process.stdout.write(`${p.lesson_class} / ${p.model} / ${p.harness}: ${p.state} (${p.presentation}, holdout ${p.holdout})\n`);
+    return;
+  }
+  const report = await api.gatingReport(Number(flag(a, 'days') ?? 90));
+  if (has(a, 'json')) {
+    process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+    return;
+  }
+  if (report.decisions.length === 0) {
+    process.stdout.write('No injections logged yet. Sessions with a SessionStart brief start the measurement.\n');
+  }
+  const pct = (v: number | null) => (v === null ? '  -  ' : `${(v * 100).toFixed(1).padStart(5)}%`);
+  for (const d of report.decisions) {
+    process.stdout.write(
+      `${d.lesson_class.padEnd(14)} ${d.model.padEnd(28)} ${d.harness.padEnd(12)} shown ${String(d.on.exposed).padStart(4)} recur ${pct(d.on.recurrence)} | withheld ${String(d.off.exposed).padStart(4)} recur ${pct(d.off.recurrence)}  -> ${d.suggestion}\n    ${d.reason}\n`,
+    );
+  }
+  const changes = report.decisions.filter((d) => d.suggestion !== 'keep');
+  if (has(a, 'apply')) {
+    for (const d of changes) {
+      await api.setProfile({ lesson_class: d.lesson_class, model: d.model, harness: d.harness, state: d.suggestion as 'on' | 'index_only', presentation: d.suggestion === 'index_only' ? 'index' : 'full', holdout: 0.05, note: d.reason.slice(0, 500) });
+      process.stdout.write(`applied: ${d.lesson_class} / ${d.model} / ${d.harness} -> ${d.suggestion}\n`);
+    }
+  } else if (changes.length > 0) {
+    process.stdout.write(`\n${changes.length} suggestion(s). Review, then: watchtower gating --apply\n`);
+  }
+}
+
 async function cmdStats(a: Args): Promise<void> {
   const api = httpBrain(BASE, TOKEN);
   process.stdout.write(`${JSON.stringify(await api.stats(flag(a, 'project') ?? null), null, 2)}\n`);
@@ -401,6 +444,8 @@ const HELP = `watchtower ${WATCHTOWER_VERSION}
   history [QUERY] [--category ${TURN_CATEGORIES.join('|')}] [--role user|agent] [--project NAME] [--since 7d] [--limit N] [--json]
   stats [--project NAME]
   digest [--days 7] [--project NAME] [--json]
+  gating [--days 90] [--apply] [--json]      does memory help, per lesson class, model and harness?
+  gating set CLASS MODEL HARNESS pilot|on|index_only|off [--presentation full|index] [--holdout 0.15]
   export-rules [--target auto|claude|claude-md|agents|cursor] [--project NAME] [--write] [--dir PATH]
   forget SESSION_KEY --yes
   install-shell [--shell zsh|bash]
@@ -435,6 +480,8 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
       return cmdStats(a);
     case 'digest':
       return cmdDigest(a);
+    case 'gating':
+      return cmdGating(a);
     case 'export-rules':
       return cmdExportRules(a);
     case 'forget':
