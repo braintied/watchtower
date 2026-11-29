@@ -31,6 +31,7 @@ const fake: BrainApi = {
   async markStale() { return { marked: 0 }; },
   async proposeConsolidation() { return []; },
   async skills() { return []; },
+  async toolFailure() { return { mode: 'observe' as const, matched: false, text: '' }; },
   async proposals() { return []; },
   async decideProposal(id) { return { id, status: 'rejected' }; },
   async intent(i) {

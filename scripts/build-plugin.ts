@@ -33,6 +33,7 @@ export const PLUGIN_HOOK_FILES = [
   'prompt-recall.sh',
   'subagent-brief.sh',
   'pre-compact.sh',
+  'tool-failure.sh',
   'lib/http.sh',
   'lib/project-slug.sh',
   'lib/refuse-hosted.sh',
@@ -85,6 +86,7 @@ export const hooksJson = {
     Stop: [{ hooks: [hook('session-ingest.sh', 30)] }],
     SubagentStart: [{ hooks: [hook('subagent-brief.sh', 8)] }],
     PreCompact: [{ hooks: [hook('pre-compact.sh', 5)] }],
+    PostToolUseFailure: [{ hooks: [hook('tool-failure.sh', 5)] }],
     UserPromptSubmit: [{ hooks: [hook('prompt-recall.sh', 5)] }],
   },
 };

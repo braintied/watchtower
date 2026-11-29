@@ -14,6 +14,9 @@ createServer((req, res) => {
     if (path === '/webhooks/session-start') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ status: 'ok', brief: parsed?.recall ? '## STUB BRIEF\n- something' : '' }));
+    } else if (path === '/api/hook/tool-failure') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ mode: 'inform', matched: true, text: parsed?.error?.includes('Exit code 1') ? 'STUB FAILURE NOTE' : '' }));
     } else if (path === '/api/brief') {
       res.writeHead(200, { 'Content-Type': 'text/markdown' });
       res.end('## STUB PROMPT BRIEF');

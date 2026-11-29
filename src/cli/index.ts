@@ -26,13 +26,14 @@ import { planExport, singleTarget } from './export.js';
 import { staleLessons, trackedFiles } from './stale.js';
 import { discoverMemory, toLesson } from '../native/claude-memory.js';
 import { GENERATED_MARKER, renderSkillFile, SKILL_DIRS } from '../brain/skills.js';
+import { formatHookOutput, HOOK_EVENTS, normalizeHookInput, PRE_COMPACT_NOTE, type HookEvent } from './hook.js';
 import { renderDigest } from '../brain/digest.js';
 import { TURN_CATEGORIES } from '../brain/classify.js';
 import { detectSource, parseExport, toPayloads, type ImportSource } from '../importers.js';
 import { httpBrain } from '../mcp/client.js';
 import { cwdIsRepo, resolveProjectSlug } from '../project-slug.js';
 import { ADAPTERS } from '../session-adapters.js';
-import { DEFAULT_WATCHTOWER_URL, type SessionPayload } from '../types.js';
+import { CODING_SESSION_SOURCES, DEFAULT_WATCHTOWER_URL, type SessionPayload } from '../types.js';
 import { WATCHTOWER_VERSION } from '../version.js';
 import { loadState, saveState } from './state.js';
 import { readSpool, spoolPath, spoolToPayloads, trimSpool } from './terminal.js';
@@ -337,6 +338,64 @@ async function cmdGating(a: Args): Promise<void> {
   }
 }
 
+function harnessSource(h: string): string {
+  if (h === 'claude' || h === 'claude-code' || h === 'claude_code') return 'claude_code';
+  return (CODING_SESSION_SOURCES as readonly string[]).includes(h) ? h : 'other';
+}
+
+async function cmdHook(a: Args): Promise<void> {
+  const event = a._[1] as HookEvent | undefined;
+  if (event === undefined || !(HOOK_EVENTS as readonly string[]).includes(event)) {
+    die(`usage: watchtower hook ${HOOK_EVENTS.join('|')} --harness NAME [--format claude|text]   (reads the harness's hook JSON on stdin)`);
+  }
+  const harness = (flag(a, 'harness') ?? 'other').toLowerCase();
+  const format = flag(a, 'format') === 'text' ? 'text' : 'claude';
+  let raw: unknown = {};
+  try {
+    const input = process.stdin.isTTY ? '' : readFileSync(0, 'utf8');
+    raw = input.trim() === '' ? {} : JSON.parse(input);
+  } catch {
+    raw = {};
+  }
+  if (event === 'pre-compact') {
+    process.stdout.write(formatHookOutput(event, PRE_COMPACT_NOTE, format));
+    return;
+  }
+  const h = normalizeHookInput(raw);
+  const cwd = h.cwd ?? process.cwd();
+  const project = existsSync(cwd) ? (resolveProjectSlug(cwd, process.env) ?? null) : path.basename(cwd);
+  const source = harnessSource(harness);
+  const sessionKey = h.session_id !== null ? `${source === 'claude_code' ? 'claude' : source}:${h.session_id}` : null;
+  const api = httpBrain(BASE, TOKEN);
+  const withTimeout = <T,>(p: Promise<T>) => Promise.race([p, new Promise<T>((_, reject) => setTimeout(() => reject(new Error('timeout')), Number(process.env.WATCHTOWER_RECALL_TIMEOUT ?? 3) * 1000))]);
+  try {
+    let context = '';
+    if (event === 'session-start') {
+      if (sessionKey === null) return;
+      const res = await withTimeout(
+        fetch(`${BASE}/webhooks/session-start`, {
+          method: 'POST',
+          headers: headers(),
+          body: JSON.stringify({ session_key: sessionKey, source, project_slug: project ?? undefined, directory: cwd, started_at: new Date().toISOString(), recall: process.env.WATCHTOWER_RECALL !== '0', reason: h.reason ?? 'startup', model: h.model ?? undefined }),
+        }).then((r) => r.json() as Promise<{ brief?: string }>),
+      );
+      context = res.brief ?? '';
+    } else if (event === 'prompt') {
+      if (h.prompt === null || h.prompt.length < 20) return;
+      context = await withTimeout(api.brief({ project, query: h.prompt.slice(0, 2000), reason: 'prompt', limit: 5, max_chars: 2500, session_key: sessionKey, model: h.model, harness: source }));
+    } else if (event === 'subagent-start') {
+      context = await withTimeout(api.brief({ project, reason: 'subagent', limit: 6, max_chars: 2500, session_key: sessionKey, model: h.model, harness: source }));
+    } else if (event === 'tool-failure') {
+      if (h.error === null) return;
+      const r = await withTimeout(api.toolFailure({ project, session_key: sessionKey, model: h.model, harness: source, tool: h.tool, input: h.tool_input, error: h.error }));
+      context = r.text;
+    }
+    process.stdout.write(formatHookOutput(event, context, format));
+  } catch {
+    // A slow or absent server must never break the harness.
+  }
+}
+
 async function cmdExportSkills(a: Args): Promise<void> {
   const target = flag(a, 'target') ?? 'agents';
   const base = SKILL_DIRS[target];
@@ -581,6 +640,7 @@ const HELP = `watchtower ${WATCHTOWER_VERSION}
   gating set CLASS MODEL HARNESS pilot|on|index_only|off [--presentation full|index] [--holdout 0.15]
   export-rules [--target auto|claude|claude-md|agents|cursor] [--project NAME] [--write] [--dir PATH]
   intent "REQUEST" [--project NAME] [--files a,b] [--refine] [--json]   a task brief from your history; pipe it into any agent
+  hook session-start|prompt|tool-failure|subagent-start|pre-compact --harness NAME [--format claude|text]   any harness's hooks
   export-skills [--target agents|claude|copilot] [--project NAME] [--write] [--dir PATH]   SKILL.md for procedures verified in 3+ sessions
   consolidate [--project NAME|all] [--apply ID|all] [--reject ID]   merge near-duplicate lessons (proposed, then applied by you)
   check [--project NAME] [--dir PATH] [--apply]   find lessons about files that no longer exist
@@ -627,6 +687,8 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
       return cmdConsolidate(a);
     case 'export-skills':
       return cmdExportSkills(a);
+    case 'hook':
+      return cmdHook(a);
     case 'export-rules':
       return cmdExportRules(a);
     case 'forget':

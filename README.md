@@ -444,6 +444,15 @@ that origin to `WATCHTOWER_ALLOWED_ORIGINS` so its writes are accepted.
   daily (Inngest job `watchtower/retention`). Unset keeps everything.
 - MCP tools cannot delete anything; forgetting is for you, not agents.
 
+## Any harness: one hook vocabulary, failure recall
+
+`watchtower hook session-start|prompt|tool-failure|subagent-start|pre-compact --harness NAME` wires any harness with hooks: Codex, Gemini CLI, Copilot, Cursor, OpenCode, goose and others. It normalises each harness's input, and prints Claude Code-style JSON or plain text. **Failure recall** matches a failing tool call to the lesson its earlier occurrences produced, in this project or as toolchain knowledge from others. It observes by default, logging what it would have shown, and adds a factual note once per session with `WATCHTOWER_FAILURE_RECALL=inform`. Per-harness wiring and how verified each format is: [docs/harnesses.md](docs/harnesses.md).
+
+## Merging near-duplicates; exporting skills
+
+- `watchtower consolidate` proposes merges of lessons that say the same thing (same project and kind, near-identical wording). Nothing changes until you apply one with `--apply ID|all`. Applying moves the evidence to the kept lesson and marks the rest superseded, never deleted. A merged-away wording that recurs adds evidence to the kept lesson.
+- `watchtower export-skills --write` writes compact `SKILL.md` files (Agent Skills format; `.agents/skills`, or `--target claude|copilot`). It writes one only for a procedure the evidence verified: the command failed, specific steps ran, and it passed, in 3+ sessions or approved by you. Generated skills whose evidence no longer qualifies are removed; hand-written skills are never touched.
+
 ## Intent: from a short request to a brief
 
 You say "make the checkout tests reliable". Watchtower knows what the words leave out, and assembles it into a task brief any agent can act on:

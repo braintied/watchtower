@@ -16,6 +16,7 @@ import { briefBudget, decide, lessonClass, planGate, LESSON_CLASSES, type Decisi
 import { buildIntentPack, renderIntent, type IntentPack } from './intent.js';
 import { proposeMerges, type ConsolidationLesson } from './consolidate.js';
 import { buildSkills, type Skill } from './skills.js';
+import { failureKey, failureMode, failureNote, type FailureLesson, type FailureMode } from './failure.js';
 import { getLlm } from '../providers/llm.js';
 import type { LessonCandidate } from './extract.js';
 import { fingerprintText } from './fingerprint.js';
@@ -113,6 +114,7 @@ export interface BrainApi {
   rules(project: string | null, target: 'markdown' | 'cursor'): Promise<string>;
   profiles(): Promise<Profile[]>;
   evidence(id: string): Promise<LessonEvidence>;
+  toolFailure(input: FailureInput): Promise<{ mode: FailureMode; matched: boolean; lesson_id?: string; text: string }>;
   proposeConsolidation(project: string | null): Promise<ProposalRow[]>;
   skills(project: string | null): Promise<Skill[]>;
   proposals(status: string, project?: string | null): Promise<ProposalRow[]>;
@@ -378,6 +380,49 @@ export const brain: BrainApi = {
     return { id, status: 'rejected' };
   },
 
+  async toolFailure(input) {
+    const mode = failureMode();
+    if (mode === 'off') return { mode, matched: false, text: '' };
+    const project = input.project ?? null;
+    const key = failureKey(project, input.error);
+    if (key === null) return { mode, matched: false, text: '' };
+    const cols = 'id, project_slug, kind, title, attempted, resolution, status, session_count, origin';
+    let lesson: FailureLesson | null = null;
+    let otherProject = false;
+    if (project !== null) {
+      const { data } = await queryWatchtower('lessons').select(cols).eq('fingerprint', key.fingerprint).eq('project_slug', project).not('status', 'in', '(dismissed,superseded)').is('stale_at', null).limit(1);
+      lesson = ((data ?? []) as unknown as FailureLesson[])[0] ?? null;
+    }
+    if (lesson === null) {
+      // Toolchain knowledge: the same error in another repository, a solved one first.
+      const { data } = await queryWatchtower('lessons').select(cols).eq('signature', key.signature).not('status', 'in', '(dismissed,superseded)').is('stale_at', null).order('session_count', { ascending: false }).limit(10);
+      const rows = (data ?? []) as unknown as FailureLesson[];
+      lesson = rows.find((r) => r.resolution !== null) ?? rows[0] ?? null;
+      otherProject = lesson !== null;
+    }
+    if (lesson === null) return { mode, matched: false, text: '' };
+
+    const sessionKey = input.session_key ?? null;
+    if (sessionKey !== null) {
+      // Once per lesson per session: a loop of the same failure gets one note.
+      const { data: prior } = await queryWatchtower('injections').select('id').eq('session_key', sessionKey).eq('channel', 'failure').eq('arm', 'on').contains('lesson_ids', [lesson.id]).limit(1);
+      if ((prior ?? []).length > 0) return { mode, matched: true, lesson_id: lesson.id, text: '' };
+    }
+    const recalled = { ...lesson, scope: otherProject ? 'toolchain' : 'project' } as unknown as RecalledLesson;
+    let arm: 'on' | 'off' = 'off';
+    if (mode === 'inform') {
+      const plan = planGate([recalled], { sessionKey, model: input.model ?? null, harness: input.harness ?? null }, await loadProfiles());
+      arm = plan.shown.length > 0 ? 'on' : 'off';
+    }
+    const text = arm === 'on' ? failureNote(lesson, otherProject) : '';
+    if (sessionKey !== null) {
+      await logInjections(sessionKey, project, input.model ?? null, input.harness ?? null, 'failure', [
+        { lesson_class: lessonClass(recalled), arm, presentation: 'full', lesson_ids: [lesson.id], chars: text.length },
+      ]).catch(() => undefined);
+    }
+    return { mode, matched: true, lesson_id: lesson.id, text };
+  },
+
   async evidence(id) {
     const { data: lesson, error } = await queryWatchtower('lessons')
       .select('id, project_slug, kind, title, status, regressed, origin, session_count, files, first_seen_at, last_seen_at, approved_at, stale_at, stale_reason')
@@ -563,6 +608,17 @@ export const brain: BrainApi = {
     return renderRules(res.lessons, { project, target });
   },
 };
+
+export const FailureInputSchema = z.object({
+  project: z.string().min(1).max(200).nullable().optional(),
+  session_key: z.string().max(300).nullable().optional(),
+  model: z.string().max(200).nullable().optional(),
+  harness: z.string().max(100).nullable().optional(),
+  tool: z.string().max(100).nullable().optional(),
+  input: z.string().max(4000).nullable().optional(),
+  error: z.string().min(1).max(20000),
+});
+export type FailureInput = z.infer<typeof FailureInputSchema>;
 
 export const IntentInputSchema = z.object({
   instruction: z.string().min(3).max(8000),

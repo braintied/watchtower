@@ -111,6 +111,14 @@ printf '%s' "$OUT" | jq -e '.hookSpecificOutput.hookEventName == "UserPromptSubm
 echo '{}' | bash "$ROOT/plugin/hooks/pre-compact.sh" | grep -q '\[wt:xxxxxxxx\]' || fail "PreCompact guidance"
 pass "plugin hooks: options from the plugin config, SubagentStart brief, opt-in prompt recall, PreCompact"
 
+# --- PostToolUseFailure: the failure goes to the server; its note comes back as context.
+OUT=$(jq -n -c --arg cwd "$TMP" '{session_id:"tf-1", cwd:$cwd, tool_name:"Bash", tool_input:{command:"npm test"}, error:"Exit code 1\nFAIL a.test.ts"}' | bash "$ROOT/hooks/tool-failure.sh")
+printf '%s' "$OUT" | jq -e '.hookSpecificOutput.hookEventName == "PostToolUseFailure" and .hookSpecificOutput.additionalContext == "STUB FAILURE NOTE"' >/dev/null || fail "tool-failure output: $OUT"
+grep '/api/hook/tool-failure' "$TMP/requests.jsonl" | tail -1 | jq -e '.body.tool == "Bash" and .body.input == "npm test" and (.body.session_key | startswith("claude:"))' >/dev/null || fail "tool-failure payload"
+OUT=$(jq -n -c --arg cwd "$TMP" '{session_id:"tf-1", cwd:$cwd, tool_name:"Bash", error:"something else"}' | bash "$ROOT/hooks/tool-failure.sh")
+[ -z "$OUT" ] || fail "no note expected: $OUT"
+pass "PostToolUseFailure hook: failure sent, note returned as context, silent otherwise"
+
 # --- Installed layout: the hooks work from ~/.claude/hooks/watchtower.
 (cd "$ROOT" && npx --no-install tsx scripts/install-hooks.ts --prompt-recall >/dev/null)
 [ -f "$HOME/.claude/hooks/watchtower/lib/refuse-hosted.sh" ] || fail "installer did not copy lib/"

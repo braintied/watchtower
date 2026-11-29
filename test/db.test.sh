@@ -344,12 +344,38 @@ if [ -f "$ROOT/dist/cli.mjs" ]; then
   node "$ROOT/dist/cli.mjs" export-skills --project "$SKP" --write --dir "$SKD" | grep -q "watchtower-npm-run-build/SKILL.md" || fail "export-skills --write"
   F="$SKD/.agents/skills/watchtower-npm-run-build/SKILL.md"
   grep -q "^name: watchtower-npm-run-build$" "$F" && grep -q 'Verified in 3 past sessions' "$F" && grep -q '1. `npm i zod-skilltest@4`' "$F" || fail "skill content: $(cat "$F")"
-  SID=$(get "/api/lessons?project=$SKP" | jq -r '[.lessons[] | select(.kind == "error")][0].id')
+  SID=$(get "/api/lessons?project=$SKP" | jq -r '[.lessons[] | select(.kind == "error" and .scope == "project")][0].id')
   curl -sS -f "${AUTH[@]}" -X PATCH "$B/api/lessons/$SID" -H 'Content-Type: application/json' -d '{"status":"dismissed"}' >/dev/null
   node "$ROOT/dist/cli.mjs" export-skills --project "$SKP" --write --dir "$SKD" | grep -q "removed" || fail "generated skill not retired"
   [ ! -e "$F" ] && [ -f "$SKD/.agents/skills/my-own-skill/SKILL.md" ] || fail "retirement removed the wrong thing"
   rm -rf "$SKD"
   pass "skills: a fix verified in 3 sessions becomes a compact SKILL.md; dismissing it retires the generated skill; hand-written skills untouched"
+fi
+
+# ─── failure-triggered recall: observe by default, inform when enabled ──────
+FP="$P-fail"
+post /webhooks/session "$(jq -n -c --arg p "$FP" '{session_key: ("claude:" + $p + "-1"), source: "claude_code", project_slug: $p, metadata: {raw_content: "[tool:Bash] npm run build\n[tool_error:Bash] Error: Cannot find module failrecall-pkg\n    at /r/src/index.ts:1:1\n[tool:Bash] npm i failrecall-pkg\n[tool:Bash] npm run build\n[assistant] Builds now."}}')" >/dev/null
+post /webhooks/session-start "$(jq -n -c --arg p "$FP" '{session_key: ("claude:" + $p + "-2"), project_slug: $p, started_at: "2026-11-29T10:00:00Z"}')" >/dev/null
+OBS=$(post /api/hook/tool-failure "$(jq -n -c --arg p "$FP" '{project: $p, session_key: ("claude:" + $p + "-2"), tool: "Bash", input: "npm run build", error: "Error: Cannot find module failrecall-pkg\n    at /other/path/index.ts:9:9"}')")
+printf '%s' "$OBS" | jq -e '.mode == "observe" and .matched == true and .text == ""' >/dev/null || fail "observe mode: $OBS"
+post /api/hook/tool-failure "$(jq -n -c --arg p "$FP" '{project: $p, error: "Error: something nobody has seen before at all"}')" | jq -e '.matched == false' >/dev/null || fail "unmatched failure"
+pass "failure recall (observe): a live failure matches its earlier lesson by fingerprint and stays silent"
+if [ -n "${WATCHTOWER_INFORM_URL:-}" ]; then
+  IB="$WATCHTOWER_INFORM_URL"
+  ipost() { curl -sS -f "${AUTH[@]}" -X POST "$IB$1" -H 'Content-Type: application/json' -d "$2"; }
+  ipost /webhooks/session-start "$(jq -n -c --arg p "$FP" '{session_key: ("claude:" + $p + "-3"), project_slug: $p, started_at: "2026-11-29T10:00:00Z"}')" >/dev/null
+  N1=$(ipost /api/hook/tool-failure "$(jq -n -c --arg p "$FP" '{project: $p, session_key: ("claude:" + $p + "-3"), error: "Error: Cannot find module failrecall-pkg"}')")
+  printf '%s' "$N1" | jq -e '.text | test("seen in 1 past session\\. What worked then: `npm run build` passed after: `npm i failrecall-pkg`")' >/dev/null || fail "inform note: $N1"
+  ipost /api/hook/tool-failure "$(jq -n -c --arg p "$FP" '{project: $p, session_key: ("claude:" + $p + "-3"), error: "Error: Cannot find module failrecall-pkg"}')" | jq -e '.matched and .text == ""' >/dev/null || fail "second note in one session"
+  # Another project: the same error is toolchain knowledge, attributed.
+  N3=$(ipost /api/hook/tool-failure "$(jq -n -c --arg p "$FP-elsewhere" '{project: $p, error: "Error: Cannot find module failrecall-pkg"}')")
+  printf '%s' "$N3" | jq -e --arg p "$FP" '.text | contains("in " + $p)' >/dev/null || fail "cross-project note: $N3"
+  if [ -f "$ROOT/dist/cli.mjs" ]; then
+    CX=$(jq -n -c '{conversation_id: "cx-1", cwd: "/nonexistent", toolName: "shell", tool_input: {command: "npm run build"}, tool_response: {exit_code: 1, stderr: "Error: Cannot find module failrecall-pkg"}}' | WATCHTOWER_URL="$IB" node "$ROOT/dist/cli.mjs" hook tool-failure --harness codex)
+    printf '%s' "$CX" | jq -e '.hookSpecificOutput.hookEventName == "PostToolUseFailure" and (.hookSpecificOutput.additionalContext | test("Watchtower: this error was seen"))' >/dev/null || fail "watchtower hook (codex): $CX"
+    [ -z "$(echo 'not json' | WATCHTOWER_URL="http://127.0.0.1:9" node "$ROOT/dist/cli.mjs" hook tool-failure --harness gemini)" ] || fail "hook printed something with no server"
+  fi
+  pass "failure recall (inform): a factual note once per session, toolchain knowledge across projects, any harness via watchtower hook"
 fi
 
 echo "all integration tests passed ($P)"

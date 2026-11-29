@@ -12,7 +12,7 @@
 
 import { Hono, type Context } from 'hono';
 import { z } from 'zod';
-import { brain, IntentInputSchema, InvalidLessonError, LessonPatchSchema, NewLessonSchema, NotFoundError, ProfileInputSchema, TurnSearchSchema } from '../brain/service.js';
+import { brain, FailureInputSchema, IntentInputSchema, InvalidLessonError, LessonPatchSchema, NewLessonSchema, NotFoundError, ProfileInputSchema, TurnSearchSchema } from '../brain/service.js';
 import { TURN_CATEGORIES } from '../brain/classify.js';
 import { renderBrief } from '../brain/brief.js';
 import { renderDigest } from '../brain/digest.js';
@@ -126,6 +126,16 @@ export function brainRoutes(): Hono {
 
   // Consolidation is proposed by anyone with the token and decided by a person.
   // There is no MCP tool for it.
+  api.post('/hook/tool-failure', async (c) => {
+    const parsed = FailureInputSchema.safeParse(await readJson(c));
+    if (!parsed.success) return c.json({ error: 'Validation failed', issues: z.treeifyError(parsed.error) }, 400);
+    try {
+      return c.json(await brain.toolFailure(parsed.data));
+    } catch (err) {
+      return fail(c, err);
+    }
+  });
+
   api.get('/skills', async (c) => {
     try {
       return c.json({ skills: await brain.skills(param(c, 'project')) });

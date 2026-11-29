@@ -169,7 +169,7 @@ function clip(s: string, n: number): string {
 }
 
 /** The first line of a block that is an error, skipping stack frames. */
-function firstErrorLine(text: string, strict: boolean): string | null {
+export function firstErrorLine(text: string, strict: boolean): string | null {
   const lines = text.split('\n');
   for (const line of lines) {
     if (line.trim().length < 6) continue;

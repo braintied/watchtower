@@ -21,6 +21,16 @@ export const CODING_SESSION_SOURCES = [
   'terminal',
   // Anything else, through the generic importer.
   'import',
+  // Harnesses wired through `watchtower hook` (any harness with hooks).
+  'copilot',
+  'antigravity',
+  'goose',
+  'windsurf',
+  'cline',
+  'aider',
+  'zed',
+  'amp',
+  'other',
 ] as const;
 
 export type CodingSessionSource = (typeof CODING_SESSION_SOURCES)[number];
