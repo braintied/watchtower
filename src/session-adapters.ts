@@ -177,6 +177,60 @@ export function codexPatchFiles(body: string, cwd: string | null): string[] {
   return files;
 }
 
+/** A Codex tool call, kept until its output says whether it failed. */
+export interface CodexCall {
+  name: string;
+  input: string;
+}
+
+/** The command or input a Codex tool call ran, for a `tool` message. */
+export function codexCallInput(name: string, body: string): string {
+  try {
+    const args = JSON.parse(body) as Record<string, unknown>;
+    const cmd = args['command'] ?? args['cmd'];
+    if (Array.isArray(cmd)) {
+      // ["bash", "-lc", "npm test"] -> "npm test"
+      const parts = cmd.map(String);
+      const last = parts[parts.length - 1] ?? '';
+      return (parts.length >= 3 && /^-?l?c$/.test(parts[parts.length - 2]?.replace(/^-+/, '') ?? '') ? last : parts.join(' ')).slice(0, 300);
+    }
+    if (typeof cmd === 'string') return cmd.slice(0, 300);
+    for (const k of ['file_path', 'path', 'query', 'url']) {
+      if (typeof args[k] === 'string') return String(args[k]).slice(0, 300);
+    }
+  } catch {
+    // apply_patch and other custom tools pass raw text.
+  }
+  const firstLine = body.split('\n').find((l) => l.trim() !== '') ?? '';
+  return `${name === 'apply_patch' ? 'apply_patch ' : ''}${firstLine}`.slice(0, 300);
+}
+
+/**
+ * Did this Codex tool output report a failure? Returns the error text, or
+ * null for success. Two shapes are in the wild: a JSON string with
+ * `metadata.exit_code`, and a plain "Exit code: N" header.
+ */
+export function codexToolFailure(output: unknown): string | null {
+  let text = typeof output === 'string' ? output : extractText(output);
+  let exitCode: number | null = null;
+  try {
+    const parsed = JSON.parse(text) as { output?: unknown; metadata?: { exit_code?: unknown } };
+    if (parsed !== null && typeof parsed === 'object') {
+      if (typeof parsed.metadata?.exit_code === 'number') exitCode = parsed.metadata.exit_code;
+      if (typeof parsed.output === 'string') text = parsed.output;
+    }
+  } catch {
+    // plain text
+  }
+  if (exitCode === null) {
+    const m = /^\s*(?:Exit code|Process exited with code):?\s*(-?\d+)/im.exec(text);
+    if (m !== null) exitCode = Number(m[1]);
+  }
+  const failed = exitCode !== null ? exitCode !== 0 : /^\s*(?:error|failed|apply_patch verification failed)\b/i.test(text);
+  if (!failed) return null;
+  return text.trim().slice(0, 1500);
+}
+
 export const codexAdapter = {
   id: 'codex',
   source: 'codex',
@@ -196,6 +250,8 @@ export const codexAdapter = {
     // Patch bodies are kept until session_meta has given the cwd that
     // resolves their relative paths. Only the bodies that name a file.
     const patchBodies: string[] = [];
+    // call_id -> call, so a failed output can be paired with what ran.
+    const calls = new Map<string, CodexCall>();
     let meta = null;
     let firstTs = null;
     let lastTs = null;
@@ -253,6 +309,23 @@ export const codexAdapter = {
           ? payload.input
           : (typeof payload.arguments === 'string' ? payload.arguments : '');
         if (body.includes('*** ')) patchBodies.push(body);
+        if (typeof payload.call_id === 'string') {
+          const name = typeof payload.name === 'string' ? payload.name : 'tool';
+          calls.set(payload.call_id, { name, input: codexCallInput(name, body) });
+        }
+        continue;
+      }
+
+      // Failed tool calls are what the brain learns from. Successful
+      // output is never forwarded (see FORWARDED_ROLES).
+      if ((payload.type === 'function_call_output' || payload.type === 'custom_tool_call_output') && process.env.WATCHTOWER_CAPTURE_TOOL_ERRORS !== '0') {
+        const error = codexToolFailure(payload.output);
+        if (error === null) continue;
+        const call = typeof payload.call_id === 'string' ? calls.get(payload.call_id) : undefined;
+        const name = call?.name ?? 'tool';
+        const at = ts ?? new Date().toISOString();
+        if (call !== undefined && call.input !== '') messages.push({ role: 'tool', content: call.input, timestamp: at, tool_name: name });
+        messages.push({ role: 'tool_error', content: error, timestamp: at, tool_name: name });
         continue;
       }
 

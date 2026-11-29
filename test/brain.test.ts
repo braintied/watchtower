@@ -90,3 +90,16 @@ test('common dead-end phrasings are caught, plain progress is not', () => {
     assert.equal(l.filter((x) => x.kind === 'dead_end').length, 0, s);
   }
 });
+
+test('relative paths keep the file name and lose the directory', () => {
+  assert.equal(normalizeErrorMessage('src/index.ts(3,10): error TS2305: x'), 'index.ts: error TS2305: x');
+  assert.equal(normalizeErrorMessage('lib/a/b.rs:4:5: error'), normalizeErrorMessage('other/b.rs:9:1: error'));
+  assert.match(normalizeErrorMessage('read and/or write failed'), /and\/or/);
+  assert.match(normalizeErrorMessage('ENOENT: open /tmp/build/cache'), /<path>/);
+});
+
+test('errorType finds codes after a location prefix', () => {
+  assert.equal(errorType("src/index.ts(3,10): error TS2305: Module 'zod'"), 'error TS2305');
+  assert.equal(errorType('src/main.rs:4:5: error[E0308]: mismatched types'), 'error[E0308]');
+  assert.equal(errorType('app.py:3: TypeError: unsupported operand'), 'TypeError');
+});

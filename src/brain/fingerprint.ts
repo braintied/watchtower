@@ -34,7 +34,7 @@ const RE_IPV4 = /\b\d{1,3}(\.\d{1,3}){3}(:\d+)?\b/g;
 const RE_HEX = /\b0x[0-9a-f]+\b|\b[0-9a-f]{12,}\b/gi;
 // Absolute or relative paths with at least one separator. The basename is
 // kept because "auth.spec.ts" is signal; the directory is not.
-const RE_PATH = /(?:[A-Za-z]:)?(?:~|\.{1,2})?(?:[\\/][\w@.+-]+)+[\\/]?/g;
+const RE_PATH = /(?:[A-Za-z]:)?(?:~|\.{1,2}|[\w@.+-]+)?(?:[\\/][\w@.+-]+)+[\\/]?/g;
 const RE_LINE_COL = /([\w.-]+\.[a-z0-9]{1,6})(?::\d+){1,2}\b/gi;
 const RE_PAREN_LINE = /\((?:line\s*)?\d+(?:[,:]\s*\d+)?\)/gi;
 const RE_LINE_WORD = /\b(line|col|column|position|offset|port|pid|attempt)\s+\d+/gi;
@@ -67,8 +67,11 @@ export function normalizeErrorMessage(input: string, keepQuoted = true): string 
     const parts = m.split(/[\\/]/).filter((p) => p.length > 0);
     const base = parts[parts.length - 1];
     if (base === undefined) return P.path;
-    // A bare directory-ish match with no extension is not useful signal.
-    return /\.[a-z0-9]{1,6}$/i.test(base) ? base : P.path;
+    // The file name is signal; the directory it sits in is not.
+    if (/\.[a-z0-9]{1,6}$/i.test(base)) return base;
+    // "and/or", "TCP/IP": words with a slash, not paths. Only rooted
+    // matches (/, ~, ., C:) without an extension collapse to <path>.
+    return /^(?:[A-Za-z]:|~|\.|[\\/])/.test(m) ? P.path : m;
   });
   s = s.replace(RE_QUOTED, (m, q: string) => {
     const inner = m.slice(1, -1);
@@ -90,8 +93,13 @@ export function normalizeErrorMessage(input: string, keepQuoted = true): string 
 export function errorType(line: string): string | null {
   const trimmed = line.replace(/^\s*(?:\[[^\]]*\]\s*)?(?:Uncaught\s+)?/, '');
   const m = RE_ERROR_TYPE.exec(trimmed);
-  if (m === null) return null;
-  return m[1] ?? null;
+  if (m !== null) return m[1] ?? null;
+  // Compilers put the location first: "src/a.ts(3,10): error TS2305: …",
+  // "a.rs:4:5: error[E0308]: …", "x.py:3: TypeError: …".
+  const coded = /\b(error TS\d+|error\[E\d+\]|ERR_[A-Z_]+)/.exec(line);
+  if (coded !== null) return coded[1] ?? null;
+  const named = /:\s*((?:[A-Z][\w$]*)?(?:Error|Exception))\b/.exec(line);
+  return named === null ? null : (named[1] ?? null);
 }
 
 /**

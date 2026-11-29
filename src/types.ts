@@ -18,9 +18,12 @@ export const CODING_SESSION_SOURCES = [
 export type CodingSessionSource = (typeof CODING_SESSION_SOURCES)[number];
 
 export interface CapturedMessage {
+  /** user | assistant, or tool (a failed call's input) / tool_error (what came back). */
   role: string;
   content: string;
   timestamp: string;
+  /** For tool and tool_error messages: which tool. */
+  tool_name?: string;
   /**
    * Explicit ordinal, when the adapter must reproduce a numbering some OTHER
    * writer already owns. Omit it and `rowsFromPayload` assigns a per-role
