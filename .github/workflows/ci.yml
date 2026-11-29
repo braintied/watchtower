@@ -53,10 +53,28 @@ jobs:
         run: docker compose up --build -d --wait --wait-timeout 180 db rest watchtower
       - name: Migrations are idempotent
         run: docker compose run --rm migrate | tee /dev/stderr | grep -q "0 applied"
-      - name: Ingest, recall, brief, turns, MCP, CLI, board
+      - name: Start a failure-recall (inform) server and a remote-MCP (OAuth) server
+        # Two more servers from dist/ against the same PostgREST: one with
+        # failure notes on, one with WATCHTOWER_PUBLIC_URL (OAuth). The key
+        # is the published local default compose uses; it grants nothing
+        # outside this stack.
+        env:
+          WATCHTOWER_REST_URL: http://127.0.0.1:54321
+          SUPABASE_SERVICE_KEY: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJyb2xlIjoic2VydmljZV9yb2xlIn0.M2d2z4SFn5C7HlJlaSLfrzuYim9nbY_XI40uWFN3hEE # git-secret-allow: published local default
+          WATCHTOWER_HOLDOUT: '0'
+        run: |
+          WATCHTOWER_FAILURE_RECALL=inform PORT=5004 nohup node dist/index.mjs > /tmp/wt5004.log 2>&1 &
+          WATCHTOWER_PUBLIC_URL=http://localhost:5005 WATCHTOWER_API_TOKEN=ci-oauth-owner-secret-1 PORT=5005 nohup node dist/index.mjs > /tmp/wt5005.log 2>&1 &
+          for p in 5004 5005; do for _ in $(seq 1 30); do curl -sf "http://localhost:$p/health" >/dev/null && break; sleep 1; done; done
+      - name: Ingest, recall, brief, turns, MCP, CLI, board, OTLP, OAuth
+        env:
+          WATCHTOWER_INFORM_URL: http://localhost:5004
+          WATCHTOWER_OAUTH_URL: http://localhost:5005
+          WATCHTOWER_OAUTH_SECRET: ci-oauth-owner-secret-1
+          DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:54322/postgres
         run: bash test/db.test.sh
       - name: Logs on failure
         if: failure()
-        run: docker compose logs --no-color
+        run: docker compose logs --no-color; cat /tmp/wt5004.log /tmp/wt5005.log || true
       - if: always()
         run: docker compose down -v

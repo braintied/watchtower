@@ -31,8 +31,15 @@ function errorResult(err: unknown) {
   return { content: [{ type: 'text' as const, text: `Watchtower error: ${err instanceof Error ? err.message : String(err)}` }], isError: true };
 }
 
-export function createWatchtowerMcpServer(api: BrainApi, opts: { defaultProject?: string | null } = {}): McpServer {
+export function createWatchtowerMcpServer(api: BrainApi, opts: { defaultProject?: string | null; readOnly?: boolean } = {}): McpServer {
   const server = new McpServer({ name: 'watchtower', version: WATCHTOWER_VERSION }, { capabilities: { tools: {} }, instructions: INSTRUCTIONS });
+  if (opts.readOnly === true) {
+    // A read-only client (an OAuth grant without write, or authless mode)
+    // never sees a tool that writes: lessons are injected into agents.
+    const register = server.registerTool.bind(server) as (...a: unknown[]) => unknown;
+    (server as unknown as { registerTool: (...a: unknown[]) => unknown }).registerTool = (name: unknown, config: unknown, cb: unknown) =>
+      (config as { annotations?: { readOnlyHint?: boolean } }).annotations?.readOnlyHint === true ? register(name, config, cb) : undefined;
+  }
   const project = (p: string | null | undefined) => (p === undefined ? (opts.defaultProject ?? null) : p);
 
   server.registerTool(

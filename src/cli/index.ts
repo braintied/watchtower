@@ -546,6 +546,24 @@ async function cmdExportRules(a: Args): Promise<void> {
   if (plan.targets.length > 0) process.stdout.write('Running agents pick this up after /clear, /compact or a restart.\n');
 }
 
+async function cmdConnections(a: Args): Promise<void> {
+  const revoke = flag(a, 'revoke');
+  const url = revoke !== undefined ? `${BASE}/api/oauth/grants/${encodeURIComponent(revoke)}` : `${BASE}/api/oauth/grants`;
+  const res = await fetch(url, { method: revoke !== undefined ? 'DELETE' : 'GET', headers: headers() });
+  if (!res.ok) die(`${res.status} ${(await res.text()).slice(0, 300)}`);
+  const body = (await res.json()) as { grants?: Array<{ id: string; client_name: string; client_id: string; scope: string[]; created_at: string; last_used_at: string | null; revoked_at: string | null }> };
+  if (has(a, 'json') || body.grants === undefined) {
+    process.stdout.write(`${JSON.stringify(body, null, 2)}\n`);
+    return;
+  }
+  const live = body.grants.filter((g) => g.revoked_at === null || has(a, 'all'));
+  if (live.length === 0) process.stdout.write('No connected clients.\n');
+  for (const g of live) {
+    const write = g.scope.includes('watchtower:write') ? 'read+write' : 'read';
+    process.stdout.write(`${g.id}  ${g.client_name}  ${write}  since ${g.created_at.slice(0, 10)}  last used ${g.last_used_at?.slice(0, 16).replace('T', ' ') ?? 'never'}${g.revoked_at !== null ? '  (revoked)' : ''}\n`);
+  }
+}
+
 async function cmdForget(a: Args): Promise<void> {
   const key = a._[1];
   if (key === undefined) die('usage: watchtower forget SESSION_KEY --yes');
@@ -644,6 +662,7 @@ const HELP = `watchtower ${WATCHTOWER_VERSION}
   export-skills [--target agents|claude|copilot] [--project NAME] [--write] [--dir PATH]   SKILL.md for procedures verified in 3+ sessions
   consolidate [--project NAME|all] [--apply ID|all] [--reject ID]   merge near-duplicate lessons (proposed, then applied by you)
   check [--project NAME] [--dir PATH] [--apply]   find lessons about files that no longer exist
+  connections [--revoke GRANT_ID] [--all] [--json]   remote MCP clients you approved (claude.ai, Desktop, Claude Code)
   forget SESSION_KEY --yes
   install-shell [--shell zsh|bash]
   doctor
@@ -691,6 +710,8 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
       return cmdHook(a);
     case 'export-rules':
       return cmdExportRules(a);
+    case 'connections':
+      return cmdConnections(a);
     case 'forget':
       return cmdForget(a);
     case 'install-shell':

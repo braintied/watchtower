@@ -21,6 +21,9 @@ import { handleSessionStartWebhook } from './webhook/session-start.js';
 import { brainRoutes } from './api/routes.js';
 import { bearerAuth, rejectCrossOrigin } from './api/auth.js';
 import { otlpHandler } from './otel/receiver.js';
+import { oauthConfig } from './oauth/core.js';
+import { mcpGuard, oauthRoutes } from './oauth/routes.js';
+import { listGrants, revokeGrant } from './oauth/store.js';
 import { brain } from './brain/service.js';
 import { createWatchtowerMcpServer } from './mcp/tools.js';
 import { assertDbConfigured, pingDb } from './lib/db.js';
@@ -85,10 +88,29 @@ for (const signal of ['logs', 'traces'] as const) {
 app.use('/api/*', async (c, next) => (c.req.path.startsWith('/api/inngest') ? next() : auth(c, next)));
 app.route('/api', brainRoutes());
 
+// Connected OAuth clients: list and revoke (static token only, like all /api).
+app.get('/api/oauth/grants', async (c) => c.json({ grants: await listGrants() }));
+app.delete('/api/oauth/grants/:id', async (c) => {
+  const id = c.req.param('id');
+  if (!/^[0-9a-f-]{36}$/i.test(id)) return c.json({ error: 'id must be a uuid' }, 400);
+  return (await revokeGrant(id)) ? c.json({ id, revoked: true }) : c.json({ error: 'no active grant with that id' }, 404);
+});
+
 // MCP over Streamable HTTP, stateless: one server instance per request.
-const mcp = createMcpHandler(() => createWatchtowerMcpServer(brain));
-app.use('/mcp', auth);
-app.all('/mcp', (c) => mcp.fetch(c.req.raw));
+// /mcp takes the static token, an OAuth access token (remote clients such
+// as claude.ai, when WATCHTOWER_PUBLIC_URL is set), or nothing in
+// read-only authless mode. Read-only callers get only read-only tools.
+const mcpFull = createMcpHandler(() => createWatchtowerMcpServer(brain));
+const mcpRead = createMcpHandler(() => createWatchtowerMcpServer(brain, { readOnly: true }));
+const oauth = oauthConfig();
+const authless = process.env.WATCHTOWER_MCP_AUTHLESS === 'read' ? 'read' : 'off';
+if (oauth !== null) {
+  app.route('/', oauthRoutes(oauth));
+  logger.info({ resource: `${oauth.publicUrl}/mcp` }, '[Watchtower] remote MCP with OAuth enabled');
+}
+if (authless === 'read') logger.warn({}, '[Watchtower] WATCHTOWER_MCP_AUTHLESS=read: anyone who can reach /mcp can read your history');
+app.use('/mcp', mcpGuard({ token, oauth, authless }));
+app.all('/mcp', (c) => (c.get('mcpAccess' as never) === 'read' ? mcpRead : mcpFull).fetch(c.req.raw));
 
 // The board. Static assets carry no data; the page reads the API with the
 // token you type, so serving it needs no auth.

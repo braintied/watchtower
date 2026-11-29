@@ -738,6 +738,34 @@ npm run install-hooks -- --url https://watchtower.your-company.dev/webhooks/sess
 Name your app anything except `ora-watchtower`. That name is
 Braintied's, and the hook refuses its host.
 
+### claude.ai, the desktop app and Cowork: remote MCP with OAuth
+
+claude.ai, the Claude desktop app, mobile, Cowork and the API's MCP connector all connect to MCP servers **from Anthropic's cloud**. They cannot reach `localhost`. Give Watchtower a public HTTPS URL, either a host as above or a tunnel to your machine (Cloudflare Tunnel, Tailscale Funnel, ngrok, …). Then turn on OAuth:
+
+```bash
+WATCHTOWER_API_TOKEN=<a long random secret>          # required: also your hooks' token
+WATCHTOWER_PUBLIC_URL=https://watchtower.your-domain.dev
+# WATCHTOWER_OAUTH_PASSWORD=<another secret>        # optional: the consent secret, if not the API token
+```
+
+Then add `https://watchtower.your-domain.dev/mcp` as a custom connector in Claude. Settings show **Connectors**, then **Add custom connector**. Leave the OAuth client fields empty. Claude Code takes the same URL: `claude mcp add --transport http watchtower https://watchtower.your-domain.dev/mcp`.
+
+How it works:
+- **Sign-in.** Watchtower acts as its own OAuth server, in the shape Claude's connector client expects:
+  - `/mcp` answers 401 with `resource_metadata`, and serves RFC 9728 and RFC 8414 metadata;
+  - PKCE S256 and public clients only;
+  - Client ID Metadata Documents first, then dynamic registration;
+  - rotating refresh tokens.
+- **Approval.** You approve each client on a consent page by typing the owner secret. Wrong secrets are throttled.
+- **Scopes.** A client gets **read** access unless you tick "record and correct lessons" (`watchtower:write`). Lessons go into your agents' context, so grant write only to clients you trust. Read-only clients never see a write tool.
+- **Replay.** A replayed code or refresh token revokes the whole grant.
+- **Which clients.** Client metadata documents are fetched only from `WATCHTOWER_OAUTH_CLIENT_HOSTS` (default `claude.ai`).
+- **Revoking.** `watchtower connections` lists the clients you approved; `watchtower connections --revoke ID` cuts one off.
+- **The static token.** `WATCHTOWER_API_TOKEN` still works on `/mcp` for hooks and local clients. OAuth tokens work only on `/mcp`, never on `/api` or `/webhooks`.
+- **Authless mode.** `WATCHTOWER_MCP_AUTHLESS=read` serves read-only tools to callers with no token. Anyone who can reach the URL can then read your history. Use it only behind a network you control.
+
+Never use `ora-watchtower.fly.dev` (Braintied's): the server refuses it as a public URL.
+
 ## Reference
 
 ### Webhook payload
@@ -809,6 +837,9 @@ streaming reducer that drops successful tool output) and
 | GET | `/api/rules?project=&target=markdown\|cursor` | The rules block |
 | GET | `/api/digest?project=&days=&format=json\|markdown` | The digest |
 | POST | `/api/memory` | One memory-tool command: `{project, model?, command: {command: "view", path: "/memories"}}` → `{text, is_error}` |
+| GET | `/.well-known/oauth-protected-resource/mcp`, `/.well-known/oauth-authorization-server` | OAuth discovery (with `WATCHTOWER_PUBLIC_URL`) |
+| GET/POST | `/oauth/authorize`, POST `/oauth/token`, `/oauth/register`, `/oauth/revoke` | OAuth for remote MCP clients |
+| GET/DELETE | `/api/oauth/grants[/:id]` | Approved clients; revoke one |
 | POST | `/v1/logs`, `/v1/traces` | OTLP/HTTP JSON from any agent's telemetry |
 | GET | `/board` | The board |
 | POST | `/mcp` | MCP over Streamable HTTP |
@@ -826,6 +857,7 @@ In schema `watchtower` (`migrations/001_init.sql`, `002_brain.sql`):
 | `turns` | Every turn: `role`, `category`, `categories`, `confidence`, `classified_by`, redacted `text`, `occurred_at`, full-text `search` |
 | `session_chunks` | Embedded transcript slices, written only by the optional analyzer |
 | `memory_files` | Notes written through the memory tool (`/memories/notes/**`), per project, redacted |
+| `oauth_clients`, `oauth_grants`, `oauth_codes`, `oauth_tokens` | Remote MCP clients and their grants; codes and tokens as hashes only |
 | `otel_messages` | Messages rebuilt from agent telemetry: role, redacted text, tool, model, time |
 | `schema_migrations` | Which migration files have been applied |
 
@@ -883,6 +915,10 @@ needs. Outside compose, put these in `.env.local`:
 | `WATCHTOWER_REST_URL` | none | The server, with a bare PostgREST. Wins over `SUPABASE_URL` |
 | `SUPABASE_URL` | none | The server, with a Supabase project (writes to `/rest/v1`) |
 | `SUPABASE_SERVICE_KEY` | none | The server. A key your PostgREST accepts |
+| `WATCHTOWER_PUBLIC_URL` | unset | The public https origin; turns on OAuth for remote MCP clients (needs `WATCHTOWER_API_TOKEN`) |
+| `WATCHTOWER_OAUTH_PASSWORD` | the API token | The secret you type to approve a client |
+| `WATCHTOWER_OAUTH_CLIENT_HOSTS` | `claude.ai` | Hosts whose OAuth client metadata documents are trusted |
+| `WATCHTOWER_MCP_AUTHLESS` | unset | `read`: read-only MCP with no token (see the warning above) |
 | `WATCHTOWER_OTEL` | `on` | `off` disables `/v1/logs` and `/v1/traces` |
 | `WATCHTOWER_OTEL_GENAI` | unset | `1` also reads generic OpenTelemetry GenAI `execute_tool` spans (Development-status conventions) |
 | `WATCHTOWER_SESSION_WEBHOOK_URL` | `http://localhost:5003/webhooks/session` | Hooks |

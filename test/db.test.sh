@@ -410,6 +410,72 @@ if [ -n "${DATABASE_URL:-}" ] && command -v psql >/dev/null; then
 fi
 pass "otlp receiver: telemetry becomes a session and lessons, identity dropped, hook captures win, protobuf and browsers refused"
 
+# Remote MCP with OAuth (a server started with WATCHTOWER_PUBLIC_URL).
+if [ -n "${WATCHTOWER_OAUTH_URL:-}" ] && [ -n "${WATCHTOWER_OAUTH_SECRET:-}" ]; then
+  OB="$WATCHTOWER_OAUTH_URL"
+  MH=(-H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' -H 'MCP-Protocol-Version: 2025-11-25')
+  H401=$(curl -s -D - -o /dev/null -X POST "$OB/mcp" "${MH[@]}" -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}')
+  printf '%s' "$H401" | grep -q '^HTTP/1.1 401' || fail "mcp without a token: $H401"
+  printf '%s' "$H401" | grep -qi "www-authenticate: Bearer resource_metadata=\"$OB/.well-known/oauth-protected-resource/mcp\"" || fail "www-authenticate: $H401"
+  curl -sS -f "$OB/.well-known/oauth-protected-resource/mcp" | jq -e --arg r "$OB/mcp" --arg o "$OB" '.resource == $r and .authorization_servers[0] == $o' >/dev/null || fail "protected resource metadata"
+  curl -sS -f "$OB/.well-known/oauth-authorization-server" | jq -e '.client_id_metadata_document_supported and (.code_challenge_methods_supported == ["S256"])' >/dev/null || fail "as metadata"
+  CID=$(curl -sS -f -X POST "$OB/oauth/register" -H 'Content-Type: application/json' -d '{"client_name":"Test client","redirect_uris":["http://127.0.0.1/callback"]}' | jq -r .client_id)
+  RED="http://127.0.0.1:43123/callback"
+  authorize() { # $1 = scope, $2 = write (1 or empty); prints the code
+    local ver chal page req loc
+    ver=$(head -c 4000 /dev/urandom | tr -dc 'A-Za-z0-9' | head -c 64)
+    chal=$(printf '%s' "$ver" | openssl dgst -sha256 -binary | base64 | tr '+/' '-_' | tr -d '=')
+    page=$(curl -sS -f -G "$OB/oauth/authorize" --data-urlencode "client_id=$CID" --data-urlencode "redirect_uri=$RED" --data-urlencode response_type=code --data-urlencode "code_challenge=$chal" --data-urlencode code_challenge_method=S256 --data-urlencode state=st8 --data-urlencode "scope=$1" --data-urlencode "resource=$OB/mcp")
+    req=$(printf '%s' "$page" | sed -n 's/.*name="request" value="\([^"]*\)".*/\1/p')
+    [ -n "$req" ] || fail "consent page: $page"
+    loc=$(curl -s -o /dev/null -w '%{redirect_url}' -X POST "$OB/oauth/authorize" -H "Origin: $OB" --data-urlencode "request=$req" --data-urlencode "secret=$WATCHTOWER_OAUTH_SECRET" --data-urlencode decision=approve ${2:+--data-urlencode write=1})
+    case "$loc" in "$RED?code="*"&state=st8"*) ;; *) fail "authorize redirect: $loc" ;; esac
+    printf '%s %s %s\n' "$(printf '%s' "$loc" | sed -n 's/.*[?&]code=\([^&]*\).*/\1/p')" "$ver" "$req"
+  }
+  read -r CODE VER REQ <<<"$(authorize 'watchtower:read')"
+  # Wrong secret and a foreign origin are refused.
+  [ "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$OB/oauth/authorize" -H "Origin: $OB" --data-urlencode "request=$REQ" --data-urlencode secret=wrong --data-urlencode decision=approve)" = 403 ] || fail "wrong secret accepted"
+  [ "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$OB/oauth/authorize" -H 'Origin: https://evil.example' --data-urlencode "request=$REQ" --data-urlencode "secret=$WATCHTOWER_OAUTH_SECRET" --data-urlencode decision=approve)" = 403 ] || fail "foreign origin accepted"
+  [ "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$OB/oauth/token" --data-urlencode grant_type=authorization_code --data-urlencode "code=$CODE" --data-urlencode "redirect_uri=$RED" --data-urlencode "client_id=$CID" --data-urlencode code_verifier=wrongwrongwrongwrongwrongwrongwrongwrongwrong1)" = 400 ] || fail "bad verifier accepted"
+  TOK=$(curl -sS -X POST "$OB/oauth/token" --data-urlencode grant_type=authorization_code --data-urlencode "code=$CODE" --data-urlencode "redirect_uri=$RED" --data-urlencode "client_id=$CID" --data-urlencode "code_verifier=$VER")
+  printf '%s' "$TOK" | jq -e '.error == "invalid_grant"' >/dev/null || fail "a code tried with a wrong verifier must be spent: $TOK"
+  # Fresh read-only grant.
+  read -r CODE VER REQ <<<"$(authorize 'watchtower:read')"
+  TOK=$(curl -sS -f -X POST "$OB/oauth/token" --data-urlencode grant_type=authorization_code --data-urlencode "code=$CODE" --data-urlencode "redirect_uri=$RED" --data-urlencode "client_id=$CID" --data-urlencode "code_verifier=$VER")
+  printf '%s' "$TOK" | jq -e '.token_type == "Bearer" and .scope == "watchtower:read" and (.access_token | startswith("wta_"))' >/dev/null || fail "token: $TOK"
+  AT=$(printf '%s' "$TOK" | jq -r .access_token)
+  TL=$(curl -sS -X POST "$OB/mcp" "${MH[@]}" -H "Authorization: Bearer $AT" -d '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' | sed -n 's/^data: //p')
+  printf '%s' "$TL" | jq -e '[.result.tools[].name] | (index("recall") != null) and (index("record_lesson") == null)' >/dev/null || fail "read-only tools: $TL"
+  # Replaying a used code revokes the grant and its tokens.
+  curl -sS -X POST "$OB/oauth/token" --data-urlencode grant_type=authorization_code --data-urlencode "code=$CODE" --data-urlencode "redirect_uri=$RED" --data-urlencode "code_verifier=$VER" | jq -e '.error == "invalid_grant"' >/dev/null || fail "code replay"
+  [ "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$OB/mcp" "${MH[@]}" -H "Authorization: Bearer $AT" -d '{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}')" = 401 ] || fail "token survived code replay"
+  # Write grant; refresh rotates; a reused refresh token revokes the grant.
+  read -r CODE VER REQ <<<"$(authorize 'watchtower:read watchtower:write' 1)"
+  TOK=$(curl -sS -f -X POST "$OB/oauth/token" --data-urlencode grant_type=authorization_code --data-urlencode "code=$CODE" --data-urlencode "redirect_uri=$RED" --data-urlencode "code_verifier=$VER")
+  printf '%s' "$TOK" | jq -e '.scope == "watchtower:read watchtower:write"' >/dev/null || fail "write scope: $TOK"
+  AT=$(printf '%s' "$TOK" | jq -r .access_token); RT=$(printf '%s' "$TOK" | jq -r .refresh_token)
+  curl -sS -X POST "$OB/mcp" "${MH[@]}" -H "Authorization: Bearer $AT" -d '{"jsonrpc":"2.0","id":4,"method":"tools/list","params":{}}' | sed -n 's/^data: //p' | jq -e '[.result.tools[].name] | index("record_lesson") != null' >/dev/null || fail "write tools"
+  T2=$(curl -sS -f -X POST "$OB/oauth/token" --data-urlencode grant_type=refresh_token --data-urlencode "refresh_token=$RT")
+  RT2=$(printf '%s' "$T2" | jq -r .refresh_token); [ "$RT2" != "$RT" ] && [ -n "$RT2" ] || fail "refresh did not rotate: $T2"
+  curl -sS -X POST "$OB/oauth/token" --data-urlencode grant_type=refresh_token --data-urlencode "refresh_token=$RT" | jq -e '.error == "invalid_grant"' >/dev/null || fail "refresh reuse"
+  curl -sS -X POST "$OB/oauth/token" --data-urlencode grant_type=refresh_token --data-urlencode "refresh_token=$RT2" | jq -e '.error == "invalid_grant"' >/dev/null || fail "grant survived refresh reuse"
+  # The static token still works for hooks and local clients.
+  curl -sS -X POST "$OB/mcp" "${MH[@]}" -H "Authorization: Bearer $WATCHTOWER_OAUTH_SECRET" -d '{"jsonrpc":"2.0","id":5,"method":"tools/list","params":{}}' | sed -n 's/^data: //p' | jq -e '.result.tools | length > 5' >/dev/null || fail "static token on /mcp"
+  # The owner sees and revokes connected clients.
+  read -r CODE VER REQ <<<"$(authorize 'watchtower:read')"
+  AT=$(curl -sS -f -X POST "$OB/oauth/token" --data-urlencode grant_type=authorization_code --data-urlencode "code=$CODE" --data-urlencode "redirect_uri=$RED" --data-urlencode "code_verifier=$VER" | jq -r .access_token)
+  GID=$(curl -sS -f "$OB/api/oauth/grants" -H "Authorization: Bearer $WATCHTOWER_OAUTH_SECRET" | jq -r '[.grants[] | select(.client_id == "'"$CID"'" and .revoked_at == null)][0].id')
+  if [ -f "$ROOT/dist/cli.mjs" ]; then
+    WATCHTOWER_URL="$OB" WATCHTOWER_API_TOKEN="$WATCHTOWER_OAUTH_SECRET" node "$ROOT/dist/cli.mjs" connections | grep -q "$GID  Test client  read" || fail "watchtower connections"
+    WATCHTOWER_URL="$OB" WATCHTOWER_API_TOKEN="$WATCHTOWER_OAUTH_SECRET" node "$ROOT/dist/cli.mjs" connections --revoke "$GID" | grep -q '"revoked": true' || fail "watchtower connections --revoke"
+  else
+    curl -sS -f -X DELETE "$OB/api/oauth/grants/$GID" -H "Authorization: Bearer $WATCHTOWER_OAUTH_SECRET" >/dev/null
+  fi
+  [ "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$OB/mcp" "${MH[@]}" -H "Authorization: Bearer $AT" -d '{"jsonrpc":"2.0","id":6,"method":"tools/list","params":{}}')" = 401 ] || fail "revoked grant still works"
+  [ "$(curl -s -o /dev/null -w '%{http_code}' "$OB/api/oauth/grants" -H "Authorization: Bearer $AT")" = 401 ] || fail "an OAuth token reached /api"
+  pass "remote MCP: 401 with resource metadata, DCR, consent with the owner secret, PKCE, scoped tools, code and refresh replay revoke the grant"
+fi
+
 if [ -n "${WATCHTOWER_INFORM_URL:-}" ]; then
   IB="$WATCHTOWER_INFORM_URL"
   ipost() { curl -sS -f "${AUTH[@]}" -X POST "$IB$1" -H 'Content-Type: application/json' -d "$2"; }

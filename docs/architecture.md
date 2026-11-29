@@ -55,6 +55,7 @@ Fly.io) live in [README.md](../README.md). Agents:
 | Successful tool output never leaves the machine | `hooks/lib/transcript-line.jq` |
 | Telemetry keeps no identity and no successful tool output | `src/otel/genai.ts` reads only role, text, tool, model and time, and reads `output` only from failed calls |
 | Telemetry never replaces a richer capture | `store` in `src/otel/receiver.ts` skips sessions that already hold a transcript |
+| A remote client cannot write lessons unless the owner granted it | `mcpGuard` and the read-only server in `src/oauth/routes.ts`, `src/mcp/tools.ts` |
 | Memory-tool paths stay under `/memories` | `safePath` in `src/brain/memory-tool.ts` |
 | Secrets are stripped before storage | `src/lib/redact.ts`, on ingest and on every lesson write |
 | A web page cannot write lessons | `rejectCrossOrigin` in `src/api/auth.ts` |

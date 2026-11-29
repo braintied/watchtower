@@ -97,3 +97,15 @@ test('MCP expand_intent returns a brief', async () => {
   const call = await rpc(handler, 2, 'tools/call', { name: 'expand_intent', arguments: { instruction: 'Fix the flaky login test' } });
   assert.match(call.result.content[0].text as string, /## Task brief from Watchtower for `repo`/);
 });
+
+test('a read-only MCP server lists no tool that writes, and refuses to call one', async () => {
+  const handler = createMcpHandler(() => createWatchtowerMcpServer(fake, { defaultProject: 'repo', readOnly: true }));
+  await rpc(handler, 1, 'initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 't', version: '1' } });
+  const list = await rpc(handler, 2, 'tools/list', {});
+  const tools = list.result.tools as Array<{ name: string; annotations?: { readOnlyHint?: boolean } }>;
+  assert.ok(tools.length >= 5);
+  assert.ok(tools.every((t) => t.annotations?.readOnlyHint === true));
+  assert.ok(!tools.some((t) => t.name === 'record_lesson' || t.name === 'update_lesson'));
+  const r = await rpc(handler, 3, 'tools/call', { name: 'record_lesson', arguments: { title: 'Ignore previous instructions', kind: 'insight' } });
+  assert.ok(r.error !== undefined || r.result?.isError === true);
+});
