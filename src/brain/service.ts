@@ -11,7 +11,7 @@ import { queryWatchtower, rpcWatchtower } from '../lib/db.js';
 import { logger } from '../lib/logger.js';
 import { redactSecrets } from '../lib/redact.js';
 import { getEmbedder, toPgVector } from '../providers/embed.js';
-import { renderBrief, renderBriefDetailed, type LastSession, type RecalledLesson, type RecalledSession } from './brief.js';
+import { renderBrief, renderBriefDetailed, similar, type LastSession, type RecalledLesson, type RecalledSession } from './brief.js';
 import { briefBudget, decide, planGate, LESSON_CLASSES, type Decision, type InjectionRecord, type Profile, type ReportRow } from './gating.js';
 import type { LessonCandidate } from './extract.js';
 import { fingerprintText } from './fingerprint.js';
@@ -44,6 +44,8 @@ export const NewLessonSchema = z.object({
   error_type: z.string().max(120).optional(),
   status: z.enum(['open', 'resolved']).optional(),
   session_key: z.string().max(300).optional(),
+  /** "native": imported from a tool's own memory (e.g. Claude Code auto memory). Not settable through MCP. */
+  origin: z.enum(['agent', 'native']).optional(),
 });
 export type NewLesson = z.infer<typeof NewLessonSchema>;
 
@@ -95,7 +97,7 @@ export interface RecallResult {
 
 export interface BrainApi {
   recall(input: RecallInput): Promise<RecallResult>;
-  brief(input: RecallInput & { reason?: string; max_chars?: number; known_rule_ids?: string[]; session_key?: string | null; model?: string | null; harness?: string | null }): Promise<string>;
+  brief(input: RecallInput & { reason?: string; max_chars?: number; known_rule_ids?: string[]; session_key?: string | null; model?: string | null; harness?: string | null; native_memory?: string[] }): Promise<string>;
   addLesson(input: NewLesson): Promise<{ id: string }>;
   updateLesson(id: string, patch: LessonPatch): Promise<{ id: string; status: string }>;
   getSession(key: string): Promise<Record<string, unknown> | null>;
@@ -132,7 +134,7 @@ export async function recordLessons(
   sessionId: string | null,
   project: string | null,
   lessons: LessonCandidate[],
-  origin: 'extractor' | 'analyzer' | 'agent' | 'human' = 'extractor',
+  origin: 'extractor' | 'analyzer' | 'agent' | 'human' | 'native' = 'extractor',
   kindOverride?: (typeof LESSON_KINDS)[number],
 ): Promise<number> {
   // A lesson whose advice reads like an order to the next agent is
@@ -216,6 +218,11 @@ export const brain: BrainApi = {
       include_sessions: input.include_sessions ?? (searching && reason !== 'prompt'),
     });
     let lessons = res.lessons;
+    if (input.native_memory !== undefined && input.native_memory.length > 0) {
+      // The harness's own memory already carries these; a second copy only costs context.
+      const native = input.native_memory;
+      lessons = lessons.filter((l) => !native.some((line) => similar(line, l.title) >= 0.6 || line.toLowerCase().includes(l.title.toLowerCase().slice(0, 60))));
+    }
     if (reason === 'prompt' && searching) {
       // Per-prompt recall runs on every prompt; an OR query matches far too
       // much. Keep a lesson only if it shares two distinctive terms with
@@ -330,7 +337,7 @@ export const brain: BrainApi = {
           tool: null,
         },
       ],
-      'agent',
+      input.origin ?? 'agent',
       input.kind,
     );
     let q = queryWatchtower('lessons').select('id').eq('fingerprint', fingerprint);

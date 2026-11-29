@@ -57,6 +57,14 @@ jq -n -c --arg cwd "$REPO" '{session_id:"repo-session", cwd:$cwd, source:"startu
 grep '/webhooks/session-start"' "$TMP/requests.jsonl" | tail -1 | jq -e '(.body.files | index("README.md") != null and index("src/db.ts") != null) and .body.branch == "feature/x"' >/dev/null || fail "changed files not sent: $(grep '/webhooks/session-start"' "$TMP/requests.jsonl" | tail -1)"
 pass "SessionStart sends changed files and branch"
 
+# --- SessionStart sends what Claude Code's auto memory will load, so the brief skips it.
+MEMP="$TMP/claude-projects/-r-app"; mkdir -p "$MEMP/memory"
+printf -- '- Use pnpm, not npm, for installs\n' > "$MEMP/memory/MEMORY.md"
+printf -- '---\ntype: feedback\ndescription: Run e2e with two workers on CI\n---\n' > "$MEMP/memory/ci.md"
+jq -n -c --arg cwd "$TMP" --arg t "$MEMP/sess-1.jsonl" '{session_id:"mem-1", cwd:$cwd, source:"startup", transcript_path:$t}' | bash "$ROOT/hooks/session-track.sh" >/dev/null
+grep '/webhooks/session-start"' "$TMP/requests.jsonl" | tail -1 | jq -e '.body.native_memory | (index("- Use pnpm, not npm, for installs") != null) and (index("Run e2e with two workers on CI") != null)' >/dev/null || fail "native memory not sent: $(grep '/webhooks/session-start"' "$TMP/requests.jsonl" | tail -1)"
+pass "SessionStart sends the native memory Claude will load (read-only)"
+
 # --- SessionStart with recall off prints nothing.
 OUT=$(jq -n -c --arg cwd "$TMP" '{session_id:"abc", cwd:$cwd}' | WATCHTOWER_RECALL=0 bash "$ROOT/hooks/session-track.sh")
 [ -z "$OUT" ] || fail "recall off printed: $OUT"

@@ -35,6 +35,8 @@ const SessionStartSchema = z.object({
   rule_ids: z.array(z.string().regex(/^[0-9a-f]{8}$/)).max(500).optional(),
   /** The model the session runs, when the harness reports it (Claude Code's SessionStart does). */
   model: z.string().max(200).optional(),
+  /** Lines the harness's own memory will load (Claude Code MEMORY.md); the brief skips repeats. */
+  native_memory: z.array(z.string().max(300)).max(300).optional(),
 });
 
 export async function handleSessionStartWebhook(c: Context): Promise<Response> {
@@ -91,6 +93,7 @@ export async function handleSessionStartWebhook(c: Context): Promise<Response> {
         session_key: body.session_key,
         model: body.model ?? null,
         harness: body.source,
+        native_memory: body.native_memory,
       });
     } catch (err) {
       // No brief is better than a failed session start.

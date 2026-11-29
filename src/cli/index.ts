@@ -24,6 +24,7 @@ import { fileURLToPath } from 'node:url';
 import { mergeRulesBlock, RulesBlockError } from '../brain/rules.js';
 import { planExport, singleTarget } from './export.js';
 import { staleLessons, trackedFiles } from './stale.js';
+import { discoverMemory, toLesson } from '../native/claude-memory.js';
 import { renderDigest } from '../brain/digest.js';
 import { TURN_CATEGORIES } from '../brain/classify.js';
 import { detectSource, parseExport, toPayloads, type ImportSource } from '../importers.js';
@@ -142,6 +143,36 @@ async function cmdSync(a: Args): Promise<void> {
     }
     if (!dry) state.lastRunMs[adapter.id] = Date.now();
     if (n > 0 || found.length > 0) process.stdout.write(`${adapter.id}: ${n} session(s)${dry ? ' (dry run)' : ''}\n`);
+  }
+
+  // Claude Code auto memory: read as untrusted input, never written.
+  if (only === undefined || only.includes('claude-memory')) {
+    let n = 0;
+    for (const mem of discoverMemory()) {
+      const project = mem.cwd !== null && existsSync(mem.cwd) ? (resolveProjectSlug(mem.cwd, process.env) ?? null) : mem.cwd !== null ? path.basename(mem.cwd) : null;
+      if (project === null) continue;
+      for (const note of mem.notes) {
+        const lesson = toLesson(note);
+        if (lesson === null) continue;
+        const key = `claude-memory:${note.file}`;
+        const mtime = statSync(note.file).mtimeMs;
+        if ((state.sent[key] ?? 0) >= mtime && !has(a, 'force')) continue;
+        if (dry) {
+          process.stdout.write(`would import ${lesson.kind}: ${lesson.title.slice(0, 80)} (${project})\n`);
+          n++;
+          continue;
+        }
+        try {
+          await httpBrain(BASE, TOKEN).addLesson({ project, kind: lesson.kind, title: lesson.title, origin: 'native' });
+          state.sent[key] = mtime;
+          n++;
+        } catch (err) {
+          // An injection-shaped note is refused by the server; that is the point.
+          process.stderr.write(`watchtower: claude-memory ${note.file}: ${err instanceof Error ? err.message : String(err)}\n`);
+        }
+      }
+    }
+    if (n > 0) process.stdout.write(`claude-memory: ${n} note(s)${dry ? ' (dry run)' : ''}\n`);
   }
 
   if (only === undefined || only.includes('terminal')) {

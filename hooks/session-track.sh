@@ -63,6 +63,21 @@ fi
 RECALL=true
 [ "${WATCHTOWER_RECALL:-1}" = "0" ] && RECALL=false
 
+# What Claude Code's own auto memory will load this session (first 200
+# lines of MEMORY.md and the notes' descriptions). Sent so the brief does
+# not repeat it. Read only; Watchtower never writes Claude's memory.
+NATIVE_JSON='[]'
+TRANSCRIPT_PATH=$(printf '%s' "$INPUT" | jq -r '.transcript_path // ""' 2>/dev/null)
+if [ -n "$TRANSCRIPT_PATH" ]; then
+  MEMDIR="$(dirname "$TRANSCRIPT_PATH")/memory"
+  if [ -d "$MEMDIR" ]; then
+    NATIVE_JSON=$( { [ -f "$MEMDIR/MEMORY.md" ] && head -200 "$MEMDIR/MEMORY.md"; \
+      for M in "$MEMDIR"/*.md; do [ -f "$M" ] && grep -m1 -E '^description:' "$M" | sed 's/^description:[[:space:]]*//'; done; } 2>/dev/null \
+      | head -c 20000 | jq -R -s -c 'split("\n") | map(select(length >= 8) | .[0:300]) | .[0:300]' 2>/dev/null)
+    [ -n "$NATIVE_JSON" ] || NATIVE_JSON='[]'
+  fi
+fi
+
 # What is being changed right now: lessons about these files rank first.
 # Paths only, never contents; at most 100; nothing outside a git repo.
 FILES_JSON='[]'
@@ -99,10 +114,11 @@ PAYLOAD=$(jq -n -c \
   --argjson max_chars "${WATCHTOWER_RECALL_MAX_CHARS:-6000}" \
   --argjson files "$FILES_JSON" \
   --argjson rule_ids "$RULE_IDS_JSON" \
+  --argjson native "$NATIVE_JSON" \
   --arg branch "$BRANCH" \
   --arg model "${MODEL:-}" \
   '{session_key: $session_key, source: $source, project_slug: $project_slug, directory: $directory,
-    started_at: $started_at, reason: $reason, recall: $recall, max_chars: $max_chars, files: $files, rule_ids: $rule_ids}
+    started_at: $started_at, reason: $reason, recall: $recall, max_chars: $max_chars, files: $files, rule_ids: $rule_ids, native_memory: $native}
    + (if $branch == "" then {} else {branch: $branch} end)
    + (if $model == "" then {} else {model: $model} end)' 2>/dev/null)
 [ -n "$PAYLOAD" ] || exit 0

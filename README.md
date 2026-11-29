@@ -404,20 +404,20 @@ Turns are redacted like everything else before they are stored.
 
 ### Rules for every agent that opens the repo
 
-The brief reaches agents whose hooks are wired to Watchtower. Rules
-files reach all of them. `watchtower export-rules --write` writes the
-lessons that have earned it into a delimited block in `CLAUDE.md`
-(`--target agents` for `AGENTS.md`, `--target cursor` for
-`.cursor/rules/watchtower.mdc`):
+`watchtower export-rules --write` defaults to `--target auto`: one native file per tool the repo uses, never two files the same tool reads.
 
-- instructions you gave;
-- errors that were solved, with the fix and the attempt that did not
-  work;
-- regressions;
-- dead ends hit more than once.
+| Repo has | Written |
+|----------|---------|
+| `CLAUDE.md` | `.claude/rules/watchtower.md`. A rules file loads like `.claude/CLAUDE.md` and does not switch off Claude Code's AGENTS.md fallback, as a newly created root `CLAUDE.md` would |
+| `AGENTS.md` | a block in `AGENTS.md` (Codex, Cursor, Copilot, Windsurf, …), plus the Claude rules file only if a `CLAUDE.md` exists |
+| `.cursor/` without AGENTS.md | `.cursor/rules/watchtower.mdc` |
+| `GEMINI.md`, `.github/copilot-instructions.md` | a block there |
+| `.ruler/` | a source file in `.ruler/` only. `.rulesync/` gets a warning, because both regenerate tool files |
+| nothing | `AGENTS.md` |
 
-Text outside the block is never touched, and rerunning replaces only
-the block. Commit it, or don't.
+Only lessons with evidence are promoted. An agent's or a tool's own note, or a correction seen once, needs two sessions or your approval (`PATCH /api/lessons/:id {"approved": true}`, or the board). Lines are attributed facts with an evidence count and a `[wt:id]`, with no orders and no capitals. The block carries a content hash, so a hand edit inside it is reported. Hidden Unicode is stripped everywhere, and lessons that read like instructions to an agent are refused.
+
+Single targets: `--target claude` (`.claude/rules/watchtower.md`), `claude-md` (a block in `CLAUDE.md`, which warns if that would hide `AGENTS.md`), `agents`, `cursor`. Text outside the block is never touched, and rerunning replaces only the block. Agents that are already running see the change after `/clear`, `/compact` or a restart. Commit it, or don't.
 
 ## The board
 
@@ -438,6 +438,53 @@ that origin to `WATCHTOWER_ALLOWED_ORIGINS` so its writes are accepted.
 - `WATCHTOWER_RETENTION_DAYS=90` forgets sessions older than 90 days,
   daily (Inngest job `watchtower/retention`). Unset keeps everything.
 - MCP tools cannot delete anything; forgetting is for you, not agents.
+
+## Does memory help? Per-model gating
+
+Memory can hurt. In REM (arXiv 2610.27377) it lowered the strongest models' resolution by 2 to 9 points while helping weaker ones, and MemDev-Bench (2610.27524) found it harming 4.8–9.9% of tasks. No study compares model families, so Watchtower measures its own, per **(lesson class, model, harness)**:
+
+- **Lesson classes:** `preference` (what you asked for), `constraint` (approaches that failed), `toolchain_fix` (a command that failed, then passed), `generic_error`, `repo_error`, `repo_fact`.
+- **Pilot:** in a randomised, deterministic share of sessions (default 15%, `WATCHTOWER_HOLDOUT`), a piloted class is withheld. Your own preferences are never withheld. `WATCHTOWER_GATING=off` shows everything.
+- **Log:** every show and withhold goes to an append-only log (lesson ids and counts, never text).
+- **Report:** `watchtower gating` compares how often each lesson's problem came back when shown against withheld, and also tool errors, human corrections and context used.
+- **Decisions:** the rule is conservative. A class goes **on** only when the 95% interval for benefit excludes zero. It drops to **pointers** (one line ending in `[wt:id]`, detail through the recall tool) when showing it brings more corrections, or shows no benefit after plenty of data. `watchtower gating --apply` adopts the suggestions, and `watchtower gating set CLASS MODEL HARNESS STATE` sets one by hand. Profiles are human decisions; no MCP tool changes them.
+- **Starting point:** frontier models start with pointers for everything except repo-specific facts and your preferences. Local models start with full lines and a 2,000-character brief.
+
+Sessions record their model (from the harness, the transcript, or the session they belong to) and the commit they started from.
+
+## Claude Code plugin
+
+One adapter among many; everything it does is also available to other tools through MCP, AGENTS.md and the CLI.
+
+```bash
+claude plugin marketplace add braintied/watchtower
+claude plugin install watchtower@watchtower
+```
+
+You're asked for `server_url` (default `http://localhost:5003`) and, if your server has one, `api_token`, which is kept in the OS keychain. `prompt_recall` is off by default. The plugin bundles:
+- the SessionStart brief;
+- Stop capture;
+- a **SubagentStart** brief, because subagents don't inherit Claude's auto memory;
+- a **PreCompact** note asking the summary to keep `[wt:id]`s;
+- the MCP server;
+- one compact skill.
+
+It has no `bin/` (so claude.ai and Cowork installs work) and needs no model key. Its always-on context cost is about 95 tokens. `plugin/` is generated from `hooks/` by `npm run build:plugin`, and a test fails when it drifts.
+
+## Evidence and staleness
+
+- **Evidence:** every lesson can show where it came from. `GET /api/lessons/:id/evidence` and the read-only MCP tool `lesson_evidence` list each session that saw it, with tool, model, commit and outcome.
+- **Staleness:** `watchtower check --apply` marks a lesson stale when all its cited files are gone from `git ls-files`, and stale lessons leave recall. If the problem happens again, the mark clears by itself. `export-rules --write` runs the check first, so lessons about deleted code never become rules.
+
+## Working with each tool's own memory
+
+Claude Code's auto memory (`~/.claude/projects/*/memory/`) is read, never written:
+- `watchtower sync` imports *feedback* notes as preferences and *project* notes as repo facts, with `origin: native`;
+- *user* notes (personal) and *reference* notes are skipped;
+- the same injection check applies, and native lessons need your approval to become rules;
+- the SessionStart hook sends what auto memory will load, and the brief skips repeats.
+
+Watchtower keeps what crosses each tool's boundary: errors and fixes, across tools, machines and people.
 
 ## Upgrading from 8.x
 
