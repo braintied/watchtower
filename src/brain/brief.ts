@@ -7,6 +7,8 @@
  * lowest-ranked first, rather than cutting one in half.
  */
 
+import { stripInvisible } from './sanitize.js';
+
 export interface RecalledLesson {
   id: string;
   project_slug: string | null;
@@ -29,6 +31,8 @@ export interface RecalledLesson {
   project_count?: number | null;
   /** The lesson is about a file being changed right now. */
   file_match?: boolean;
+  /** A human approved this lesson for rules files. */
+  approved_at?: string | null;
 }
 
 export interface RecalledSession {
@@ -127,25 +131,29 @@ function lessonContext(l: RecalledLesson): string {
   return notes.length === 0 ? '' : ` _(${notes.join('; ')})_`;
 }
 
+// Lines are attributed facts, not orders. Claude Code's hook docs ask for
+// "factual statements rather than imperative system instructions"
+// (imperative text can trip prompt-injection defences), and newer models
+// over-apply emphatic rules, so there is no MUST, no ALL CAPS.
 function formatLessonCore(l: RecalledLesson, now: Date): string {
   const title = oneLine(l.title, 220);
-  const tried = l.attempted !== null ? ` Tried: ${oneLine(l.attempted, 160)}.` : '';
-  const fixed = l.resolution !== null ? ` What worked: ${oneLine(l.resolution, 220)}` : '';
+  const tried = l.attempted !== null ? ` Tried without success: ${oneLine(l.attempted, 160)}.` : '';
+  const fixed = l.resolution !== null ? ` What worked: ${oneLine(l.resolution, 220)}.` : '';
   switch (l.kind) {
     case 'error':
       if (l.regressed) {
-        return `- REGRESSED \`${title}\`: fixed before, came back (${seen(l, now)}).${fixed}${tried}`;
+        return `- \`${title}\` came back after an earlier fix (${seen(l, now)}).${l.resolution !== null ? ` The earlier fix: ${oneLine(l.resolution, 220)}.` : ''}${tried}`;
       }
       if (l.status === 'resolved') {
-        return `- Solved \`${title}\` (${seen(l, now)}).${fixed}${tried}`;
+        return `- \`${title}\` was solved (${seen(l, now)}).${fixed}${tried}`;
       }
-      return `- Unsolved \`${title}\` (${seen(l, now)}).${tried} Do not repeat that; try a different approach.`;
+      return `- \`${title}\` is unsolved (${seen(l, now)}).${tried}`;
     case 'dead_end':
-      return `- Dead end: ${title} (${seen(l, now)}).${tried}`;
+      return `- An approach that did not work: ${title} (${seen(l, now)}).${tried}`;
     case 'fix':
-      return `- Known cause/fix: ${title} (${seen(l, now)}).`;
+      return `- A cause or fix found earlier: ${title} (${seen(l, now)}).`;
     case 'correction':
-      return `- The human said: "${title}" (${seen(l, now)}).`;
+      return `- The human asked for this: "${title}" (${seen(l, now)}).`;
     default:
       return `- ${title} (${seen(l, now)}).${fixed}`;
   }
@@ -157,14 +165,22 @@ export interface BriefOptions {
   /** "startup" | "resume" | "clear" | "compact" | "prompt" | "query" */
   reason?: string;
   now?: Date;
+  /**
+   * Rule ids (`[wt:xxxxxxxx]`) already in the repo's rules files. Those
+   * lessons are loaded by the agent already; repeating them in the brief
+   * would give it a second copy.
+   */
+  knownRuleIds?: string[];
 }
 
 /**
  * The brief. Empty string when there is nothing worth saying, so the
  * hook prints nothing and costs the agent no context.
  */
-export function renderBrief(lessons: RecalledLesson[], sessions: RecalledSession[], opts: BriefOptions): string {
+export function renderBrief(allLessons: RecalledLesson[], sessions: RecalledSession[], opts: BriefOptions): string {
   const now = opts.now ?? new Date();
+  const known = new Set(opts.knownRuleIds ?? []);
+  const lessons = known.size === 0 ? allLessons : allLessons.filter((l) => !known.has(l.id.replace(/-/g, '').slice(0, 8)));
   const budget = Math.min(opts.maxChars ?? DEFAULT_BRIEF_CHARS, MAX_BRIEF_CHARS);
   if (lessons.length === 0 && sessions.length === 0) return '';
 
@@ -213,5 +229,5 @@ export function renderBrief(lessons: RecalledLesson[], sessions: RecalledSession
   }
   if (out.length === 1) return '';
   out.push('', footer);
-  return out.join('\n');
+  return stripInvisible(out.join('\n'));
 }

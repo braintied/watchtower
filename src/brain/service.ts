@@ -15,6 +15,7 @@ import { renderBrief, type RecalledLesson, type RecalledSession } from './brief.
 import type { LessonCandidate } from './extract.js';
 import { fingerprintText } from './fingerprint.js';
 import { toTsQuery } from './query.js';
+import { clean, looksLikeInjection, stripInvisible } from './sanitize.js';
 import { TURN_CATEGORIES } from './classify.js';
 import { renderRules } from './rules.js';
 import type { Digest } from './digest.js';
@@ -52,6 +53,8 @@ export const LessonPatchSchema = z
     title: z.string().min(4).max(400).optional(),
     superseded_by: z.string().uuid().optional(),
     note: z.string().max(500).optional(),
+    /** Approve (or un-approve) promotion into rules files. Human only. */
+    approved: z.boolean().optional(),
   })
   .refine((p) => Object.keys(p).length > 0, 'nothing to change');
 export type LessonPatch = z.infer<typeof LessonPatchSchema>;
@@ -91,7 +94,7 @@ export interface RecallResult {
 
 export interface BrainApi {
   recall(input: RecallInput): Promise<RecallResult>;
-  brief(input: RecallInput & { reason?: string; max_chars?: number }): Promise<string>;
+  brief(input: RecallInput & { reason?: string; max_chars?: number; known_rule_ids?: string[] }): Promise<string>;
   addLesson(input: NewLesson): Promise<{ id: string }>;
   updateLesson(id: string, patch: LessonPatch): Promise<{ id: string; status: string }>;
   getSession(key: string): Promise<Record<string, unknown> | null>;
@@ -126,15 +129,19 @@ export async function recordLessons(
   origin: 'extractor' | 'analyzer' | 'agent' | 'human' = 'extractor',
   kindOverride?: (typeof LESSON_KINDS)[number],
 ): Promise<number> {
-  if (lessons.length === 0) return 0;
-  const payload = lessons.map((l) => ({
+  // A lesson whose advice reads like an order to the next agent is
+  // refused, not stored: that is what memory poisoning looks like.
+  const safe = lessons.filter((l) => !looksLikeInjection(`${l.title}\n${l.resolution ?? ''}`));
+  if (safe.length === 0) return 0;
+  const store = (s: string) => stripInvisible(redactSecrets(s).redacted);
+  const payload = safe.map((l) => ({
     fingerprint: l.fingerprint,
     kind: kindOverride ?? l.kind,
-    title: redactSecrets(l.title).redacted,
-    error_type: l.error_type,
-    example: redactSecrets(l.example).redacted,
-    attempted: l.attempted === null ? null : redactSecrets(l.attempted).redacted,
-    resolution: l.resolution === null ? null : redactSecrets(l.resolution).redacted,
+    title: store(l.title),
+    error_type: clean(l.error_type),
+    example: store(l.example),
+    attempted: l.attempted === null ? null : store(l.attempted),
+    resolution: l.resolution === null ? null : store(l.resolution),
     status: l.status,
     confidence: l.confidence,
     signature: l.signature ?? null,
@@ -147,7 +154,7 @@ export async function recordLessons(
     p_origin: origin,
   });
   if (error !== null) throw new Error(`record_lessons failed: ${error.message}`);
-  return typeof data === 'number' ? data : lessons.length;
+  return typeof data === 'number' ? data : safe.length;
 }
 
 export const brain: BrainApi = {
@@ -208,10 +215,13 @@ export const brain: BrainApi = {
       // the prompt, so most prompts inject nothing.
       lessons = lessons.filter((l) => sharedTerms(input.query ?? '', [l.title, l.error_type, l.attempted, l.resolution].join(' ')) >= 2);
     }
-    return renderBrief(lessons, res.sessions, { project: res.project, reason, maxChars: input.max_chars });
+    return renderBrief(lessons, res.sessions, { project: res.project, reason, maxChars: input.max_chars, knownRuleIds: input.known_rule_ids });
   },
 
   async addLesson(input) {
+    if (looksLikeInjection(`${input.title}\n${input.resolution ?? ''}\n${input.attempted ?? ''}`)) {
+      throw new InvalidLessonError('that text reads like an instruction to an agent, not a lesson; it was not saved');
+    }
     const project = input.project ?? null;
     let sessionId: string | null = null;
     if (input.session_key !== undefined) {
@@ -256,9 +266,12 @@ export const brain: BrainApi = {
       if (patch.status === 'resolved') update.resolved_at = new Date().toISOString();
       if (patch.status === 'open') update.regressed = false;
     }
-    if (patch.resolution !== undefined) update.resolution = redactSecrets(patch.resolution).redacted;
+    for (const v of [patch.resolution, patch.title, patch.note]) {
+      if (v !== undefined && looksLikeInjection(v)) throw new InvalidLessonError('that text reads like an instruction to an agent, not a lesson; it was not saved');
+    }
+    if (patch.resolution !== undefined) update.resolution = stripInvisible(redactSecrets(patch.resolution).redacted);
     if (patch.title !== undefined) {
-      update.title = redactSecrets(patch.title).redacted;
+      update.title = stripInvisible(redactSecrets(patch.title).redacted);
       // A human's wording sticks; the extractor will not overwrite it.
       update.origin = 'human';
     }
@@ -266,7 +279,9 @@ export const brain: BrainApi = {
       update.superseded_by = patch.superseded_by;
       update.status = 'superseded';
     }
-    if (patch.note !== undefined) update.metadata = { note: redactSecrets(patch.note).redacted };
+    if (patch.note !== undefined) update.metadata = { note: stripInvisible(redactSecrets(patch.note).redacted) };
+    // Approval for rules files is a human act: the MCP tool cannot send it.
+    if (patch.approved !== undefined) update.approved_at = patch.approved ? new Date().toISOString() : null;
     const { data, error } = await queryWatchtower('lessons').update(update).eq('id', id).select('id, status').maybeSingle();
     if (error !== null) throw new Error(`update lesson failed: ${error.message}`);
     if (data === null) throw new NotFoundError(`no lesson ${id}`);
@@ -346,6 +361,7 @@ export const brain: BrainApi = {
 };
 
 export class NotFoundError extends Error {}
+export class InvalidLessonError extends Error {}
 
 /** Paths as lessons store them: the last two segments. */
 export function normalizeFiles(files: string[]): string[] {

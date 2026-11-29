@@ -55,7 +55,7 @@ test('MCP server lists the tools and answers recall with lesson ids', async () =
 
   const call = await rpc(handler, 3, 'tools/call', { name: 'recall', arguments: { query: 'boom' } });
   const text = call.result.content[0].text as string;
-  assert.match(text, /Solved `TypeError: boom`/);
+  assert.match(text, /`TypeError: boom` was solved/);
   assert.match(text, /\[id: 6f1c1b9e-0000-4000-8000-000000000001\]/);
 
   const bad = await rpc(handler, 4, 'tools/call', { name: 'update_lesson', arguments: { id: 'not-a-uuid', status: 'dismissed' } });

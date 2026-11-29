@@ -21,7 +21,8 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileS
 import { homedir, hostname } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { mergeRulesBlock } from '../brain/rules.js';
+import { mergeRulesBlock, RulesBlockError } from '../brain/rules.js';
+import { planExport, singleTarget } from './export.js';
 import { renderDigest } from '../brain/digest.js';
 import { TURN_CATEGORIES } from '../brain/classify.js';
 import { detectSource, parseExport, toPayloads, type ImportSource } from '../importers.js';
@@ -267,20 +268,47 @@ async function cmdStats(a: Args): Promise<void> {
 
 async function cmdExportRules(a: Args): Promise<void> {
   const api = httpBrain(BASE, TOKEN);
-  const target = flag(a, 'target') ?? 'claude';
-  if (!['claude', 'agents', 'cursor'].includes(target)) die('--target must be claude, agents or cursor');
+  const target = flag(a, 'target') ?? 'auto';
+  const valid = ['auto', 'claude', 'claude-md', 'agents', 'cursor'];
+  if (!valid.includes(target)) die(`--target must be one of ${valid.join(', ')}`);
   const project = currentProject(a);
-  const text = await api.rules(project, target === 'cursor' ? 'cursor' : 'markdown');
+  const dir = flag(a, 'dir') ?? process.cwd();
+  const plan = target === 'auto' ? planExport(dir, existsSync) : { targets: [singleTarget(dir, target)!], warnings: [] };
+  if (target === 'claude-md' && !existsSync(path.join(dir, 'CLAUDE.md')) && existsSync(path.join(dir, 'AGENTS.md'))) {
+    plan.warnings.push('creating CLAUDE.md stops Claude Code from reading AGENTS.md (its fallback applies only when no CLAUDE.md exists). --target claude writes .claude/rules/watchtower.md and avoids this.');
+  }
   if (!has(a, 'write')) {
+    const text = await api.rules(project, target === 'cursor' ? 'cursor' : 'markdown');
     process.stdout.write(text);
+    for (const t of plan.targets) process.stderr.write(`would write: ${path.relative(dir, t.file) || t.file} (${t.tool})\n`);
+    for (const w of plan.warnings) process.stderr.write(`note: ${w}\n`);
     return;
   }
-  const dir = flag(a, 'dir') ?? process.cwd();
-  const file = target === 'cursor' ? path.join(dir, '.cursor', 'rules', 'watchtower.mdc') : path.join(dir, target === 'agents' ? 'AGENTS.md' : 'CLAUDE.md');
-  mkdirSync(path.dirname(file), { recursive: true });
-  const next = target === 'cursor' ? text : mergeRulesBlock(existsSync(file) ? readFileSync(file, 'utf8') : '', text);
-  writeFileSync(file, next);
-  process.stdout.write(`wrote ${file}\n`);
+  const md = await api.rules(project, 'markdown');
+  let cursor: string | null = null;
+  for (const t of plan.targets) {
+    mkdirSync(path.dirname(t.file), { recursive: true });
+    let next: string;
+    if (t.format === 'cursor') {
+      cursor ??= await api.rules(project, 'cursor');
+      next = cursor;
+    } else if (t.format === 'whole') {
+      next = md;
+    } else {
+      try {
+        const merged = mergeRulesBlock(existsSync(t.file) ? readFileSync(t.file, 'utf8') : '', md);
+        if (merged.edited) process.stderr.write(`note: the Watchtower block in ${t.file} had been edited by hand; it was replaced. Put lasting edits outside the block.\n`);
+        next = merged.text;
+      } catch (err) {
+        if (err instanceof RulesBlockError) die(`${t.file}: ${err.message}`);
+        throw err;
+      }
+    }
+    writeFileSync(t.file, next);
+    process.stdout.write(`wrote ${t.file} (${t.tool})\n`);
+  }
+  for (const w of plan.warnings) process.stderr.write(`note: ${w}\n`);
+  if (plan.targets.length > 0) process.stdout.write('Running agents pick this up after /clear, /compact or a restart.\n');
 }
 
 async function cmdForget(a: Args): Promise<void> {
@@ -373,7 +401,7 @@ const HELP = `watchtower ${WATCHTOWER_VERSION}
   history [QUERY] [--category ${TURN_CATEGORIES.join('|')}] [--role user|agent] [--project NAME] [--since 7d] [--limit N] [--json]
   stats [--project NAME]
   digest [--days 7] [--project NAME] [--json]
-  export-rules [--target claude|agents|cursor] [--project NAME] [--write] [--dir PATH]
+  export-rules [--target auto|claude|claude-md|agents|cursor] [--project NAME] [--write] [--dir PATH]
   forget SESSION_KEY --yes
   install-shell [--shell zsh|bash]
   doctor

@@ -30,8 +30,8 @@ test('brief puts human instructions first and labels status', () => {
     { project: 'repo', now },
   );
   assert.ok(md.indexOf('Instructions from the human') < md.indexOf('Errors and attempts'));
-  assert.match(md, /Solved `TimeoutError` \(3 sessions, last 2d ago\)\. What worked: mock the flag/);
-  assert.match(md, /REGRESSED `ECONNREFUSED <ip>`/);
+  assert.match(md, /`TimeoutError` was solved \(3 sessions, last 2d ago\)\. What worked: mock the flag/);
+  assert.match(md, /`ECONNREFUSED <ip>` came back after an earlier fix/);
   assert.match(md, /can be stale/);
 });
 

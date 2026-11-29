@@ -72,6 +72,20 @@ if git -C "$DIRECTORY" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   BRANCH=$(git -C "$DIRECTORY" rev-parse --abbrev-ref HEAD 2>/dev/null || true)
 fi
 
+# Lessons already in this repo's rules files are loaded by the agent;
+# send their ids so the brief does not repeat them.
+RULE_IDS_JSON='[]'
+RULE_FILES=()
+for F in "$DIRECTORY/CLAUDE.md" "$DIRECTORY/.claude/CLAUDE.md" "$DIRECTORY/AGENTS.md" "$DIRECTORY/GEMINI.md" \
+         "$DIRECTORY/.github/copilot-instructions.md" "$DIRECTORY"/.claude/rules/*.md "$DIRECTORY"/.cursor/rules/*.mdc; do
+  [ -f "$F" ] && RULE_FILES+=("$F")
+done
+if [ "${#RULE_FILES[@]}" -gt 0 ]; then
+  RULE_IDS_JSON=$(grep -ohE '\[wt:[0-9a-f]{8}\]' "${RULE_FILES[@]}" 2>/dev/null | cut -c5-12 | sort -u | head -500 \
+    | jq -R -s -c 'split("\n") | map(select(length == 8))' 2>/dev/null)
+  [ -n "$RULE_IDS_JSON" ] || RULE_IDS_JSON='[]'
+fi
+
 PAYLOAD=$(jq -n -c \
   --arg session_key "$KEY" \
   --arg source "$SOURCE" \
@@ -82,9 +96,10 @@ PAYLOAD=$(jq -n -c \
   --argjson recall "$RECALL" \
   --argjson max_chars "${WATCHTOWER_RECALL_MAX_CHARS:-6000}" \
   --argjson files "$FILES_JSON" \
+  --argjson rule_ids "$RULE_IDS_JSON" \
   --arg branch "$BRANCH" \
   '{session_key: $session_key, source: $source, project_slug: $project_slug, directory: $directory,
-    started_at: $started_at, reason: $reason, recall: $recall, max_chars: $max_chars, files: $files}
+    started_at: $started_at, reason: $reason, recall: $recall, max_chars: $max_chars, files: $files, rule_ids: $rule_ids}
    + (if $branch == "" then {} else {branch: $branch} end)' 2>/dev/null)
 [ -n "$PAYLOAD" ] || exit 0
 

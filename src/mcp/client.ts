@@ -47,7 +47,7 @@ export function httpBrain(baseUrl = process.env.WATCHTOWER_URL ?? DEFAULT_WATCHT
         'GET',
         `/api/recall${qs({ project: i.project, q: i.query, limit: i.limit, include_resolved: i.include_resolved, files: i.files?.join(',') })}`,
       ),
-    brief: (i) => call<string>('GET', `/api/brief${qs({ project: i.project, q: i.query, reason: i.reason, max_chars: i.max_chars, limit: i.limit, files: i.files?.join(',') })}`, undefined, true),
+    brief: (i) => call<string>('GET', `/api/brief${qs({ project: i.project, q: i.query, reason: i.reason, max_chars: i.max_chars, limit: i.limit, files: i.files?.join(','), rule_ids: i.known_rule_ids?.join(',') })}`, undefined, true),
     digest: (project: string | null, days: number) => call<Digest>('GET', `/api/digest${qs({ project, days })}`),
     addLesson: (i: NewLesson) => call<{ id: string }>('POST', '/api/lessons', i),
     updateLesson: (id: string, p: LessonPatch) => call<{ id: string; status: string }>('PATCH', `/api/lessons/${encodeURIComponent(id)}`, p),

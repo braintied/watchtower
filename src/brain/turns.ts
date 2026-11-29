@@ -12,6 +12,7 @@
 import { createHash } from 'node:crypto';
 import { rpcWatchtower } from '../lib/db.js';
 import { redactSecrets } from '../lib/redact.js';
+import { stripInvisible } from './sanitize.js';
 import { classifyTurn, TURN_CATEGORIES, type TurnCategory } from './classify.js';
 import type { Turn } from './transcript.js';
 
@@ -67,7 +68,7 @@ export function buildTurnRows(turns: Turn[], ctx: { inRepo?: boolean }, policy: 
       category: c.category,
       categories: c.categories,
       confidence: c.confidence,
-      text: redactSecrets(text.slice(0, 8000)).redacted,
+      text: stripInvisible(redactSecrets(text.slice(0, 8000)).redacted),
       occurred_at: t.timestamp !== undefined && !Number.isNaN(Date.parse(t.timestamp)) ? t.timestamp : null,
     });
   }

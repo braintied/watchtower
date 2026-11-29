@@ -12,7 +12,7 @@
 
 import { Hono, type Context } from 'hono';
 import { z } from 'zod';
-import { brain, LessonPatchSchema, NewLessonSchema, NotFoundError, TurnSearchSchema } from '../brain/service.js';
+import { brain, InvalidLessonError, LessonPatchSchema, NewLessonSchema, NotFoundError, TurnSearchSchema } from '../brain/service.js';
 import { TURN_CATEGORIES } from '../brain/classify.js';
 import { renderBrief } from '../brain/brief.js';
 import { renderDigest } from '../brain/digest.js';
@@ -37,6 +37,7 @@ function intParam(c: Context, name: string, min: number, max: number): number | 
 
 function fail(c: Context, err: unknown): Response {
   if (err instanceof NotFoundError) return c.json({ error: err.message }, 404);
+  if (err instanceof InvalidLessonError) return c.json({ error: err.message }, 422);
   const message = err instanceof Error ? err.message : String(err);
   logger.error({ path: c.req.path, error: message }, '[Watchtower/API] Request failed');
   return c.json({ error: 'Request failed', detail: message }, 500);
@@ -87,6 +88,7 @@ export function brainRoutes(): Hono {
         max_chars: intParam(c, 'max_chars', 200, 9500),
         limit: intParam(c, 'limit', 1, 50),
         files: filesParam(c),
+        known_rule_ids: param(c, 'rule_ids')?.split(',').filter((x) => /^[0-9a-f]{8}$/.test(x)),
       });
       return c.text(md, 200, { 'Content-Type': 'text/markdown; charset=utf-8' });
     } catch (err) {

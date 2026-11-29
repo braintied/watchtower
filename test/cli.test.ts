@@ -67,7 +67,7 @@ test('turn rows: labelled, keyed stably, policy respected', () => {
 const L = (p: Partial<RecalledLesson>): RecalledLesson => ({ id: 'x', project_slug: 'r', kind: 'error', title: 't', error_type: null, attempted: null, resolution: null, status: 'open', regressed: false, confidence: 0.6, session_count: 1, first_seen_at: '', last_seen_at: '', origin: 'extractor', score: 1, ...p });
 
 test('only earned lessons become rules', () => {
-  assert.equal(promotable(L({ kind: 'correction', confidence: 0.7 })), true);
+  assert.equal(promotable(L({ kind: 'correction', confidence: 0.7, session_count: 2 })), true);
   assert.equal(promotable(L({ kind: 'error', resolution: 'pin zod', session_count: 2 })), true);
   assert.equal(promotable(L({ kind: 'error', resolution: null, session_count: 5 })), false, 'unsolved errors are for the brief, not rules');
   assert.equal(promotable(L({ kind: 'dead_end', session_count: 1 })), false);
@@ -75,14 +75,15 @@ test('only earned lessons become rules', () => {
 });
 
 test('rules block merges into an existing file without touching the rest', () => {
-  const block = renderRules([L({ kind: 'correction', title: 'Never edit generated files' })], { project: 'r', target: 'markdown' });
-  const first = mergeRulesBlock('# My project\n\nHand-written notes.\n', block);
-  assert.match(first, /^# My project\n\nHand-written notes\.\n\n<!-- watchtower:begin/);
-  const again = mergeRulesBlock(first, renderRules([L({ kind: 'correction', title: 'Changed rule' })], { project: 'r', target: 'markdown' }));
-  assert.equal(again.split(RULES_END).length, 2, 'one block');
-  assert.match(again, /Changed rule/);
-  assert.doesNotMatch(again, /Never edit generated files/);
-  assert.match(again, /Hand-written notes/);
+  const block = renderRules([L({ kind: 'correction', title: 'Never edit generated files', session_count: 2, confidence: 0.7 })], { project: 'r', target: 'markdown' });
+  const first = mergeRulesBlock('# My project\n\nHand-written notes.\n', block).text;
+  assert.match(first, /^# My project\n\nHand-written notes\.\n\n<!-- watchtower:begin sha256=[0-9a-f]{16}/);
+  const again = mergeRulesBlock(first, renderRules([L({ kind: 'correction', title: 'Changed rule', session_count: 2, confidence: 0.7 })], { project: 'r', target: 'markdown' }));
+  assert.equal(again.edited, false);
+  assert.equal(again.text.split(RULES_END).length, 2, 'one block');
+  assert.match(again.text, /Changed rule/);
+  assert.doesNotMatch(again.text, /Never edit generated files/);
+  assert.match(again.text, /Hand-written notes/);
   assert.match(renderRules([], { project: null, target: 'cursor' }), /^---\ndescription: .*\nalwaysApply: true\n---/);
 });
 
