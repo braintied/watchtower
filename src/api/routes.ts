@@ -12,7 +12,7 @@
 
 import { Hono, type Context } from 'hono';
 import { z } from 'zod';
-import { brain, FailureInputSchema, IntentInputSchema, InvalidLessonError, LessonPatchSchema, NewLessonSchema, NotFoundError, ProfileInputSchema, TurnSearchSchema } from '../brain/service.js';
+import { brain, FailureInputSchema, IntentInputSchema, MemoryInputSchema, InvalidLessonError, LessonPatchSchema, NewLessonSchema, NotFoundError, ProfileInputSchema, TurnSearchSchema } from '../brain/service.js';
 import { TURN_CATEGORIES } from '../brain/classify.js';
 import { renderBrief } from '../brain/brief.js';
 import { renderDigest } from '../brain/digest.js';
@@ -170,6 +170,19 @@ export function brainRoutes(): Hono {
     if (decision !== 'apply' && decision !== 'reject') return c.json({ error: 'apply or reject' }, 400);
     try {
       return c.json(await brain.decideProposal(id, decision));
+    } catch (err) {
+      return fail(c, err);
+    }
+  });
+
+  // Anthropic's memory tool, backed by Watchtower. Writes carry the same
+  // redaction and injection check as lessons, and browser origins are
+  // refused by rejectCrossOrigin like every other write.
+  api.post('/memory', async (c) => {
+    const parsed = MemoryInputSchema.safeParse(await readJson(c));
+    if (!parsed.success) return c.json({ error: 'Validation failed', issues: z.treeifyError(parsed.error) }, 400);
+    try {
+      return c.json(await brain.memory(parsed.data));
     } catch (err) {
       return fail(c, err);
     }

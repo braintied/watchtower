@@ -18,6 +18,7 @@ import { proposeMerges, type ConsolidationLesson } from './consolidate.js';
 import { buildSkills, type Skill } from './skills.js';
 import { failureKey, failureMode, failureNote, type FailureLesson, type FailureMode } from './failure.js';
 import { getLlm } from '../providers/llm.js';
+import { lessonBody, lessonFileName, MemoryError, runMemoryCommand, type MemoryCommand, type NoteStore } from './memory-tool.js';
 import type { LessonCandidate } from './extract.js';
 import { fingerprintText } from './fingerprint.js';
 import { toTsQuery } from './query.js';
@@ -124,6 +125,7 @@ export interface BrainApi {
   setProfile(p: ProfileInput): Promise<Profile>;
   gatingReport(days: number): Promise<{ days: number; rows: ReportRow[]; decisions: Decision[]; profiles: Profile[] }>;
   digest(project: string | null, days: number): Promise<Digest>;
+  memory(input: MemoryInput): Promise<{ text: string; is_error: boolean }>;
 }
 
 async function embedQuery(text: string | null | undefined): Promise<{ vector: string; model: string } | null> {
@@ -467,6 +469,30 @@ export const brain: BrainApi = {
     return { days, rows, decisions: decide(rows), profiles: await loadProfiles(true) };
   },
 
+  async memory(input) {
+    const project = input.project ?? null;
+    const store = noteStore(project ?? '');
+    let lessonsCache: Promise<Array<{ file: string; body: string }>> | undefined;
+    let briefCache: Promise<string> | undefined;
+    const gen = {
+      brief: () =>
+        (briefCache ??= brain
+          .brief({ project, model: input.model ?? null, harness: input.harness ?? null, session_key: input.session_key ?? null, reason: 'memory-tool', include_sessions: true })
+          .then((b) => (b.trim() === '' ? '# Watchtower brief\n\nNothing recorded for this project yet.' : b))),
+      lessons: () =>
+        (lessonsCache ??= brain
+          .recall({ project, limit: 50, include_resolved: true, include_sessions: false })
+          .then((r) => r.lessons.filter((l) => l.status !== 'dismissed' && l.status !== 'superseded').map((l) => ({ file: lessonFileName(l), body: lessonBody(l) })))),
+    };
+    const guard = { clean: (t: string) => stripInvisible(redactSecrets(t).redacted), rejects: looksLikeInjection };
+    try {
+      return { text: await runMemoryCommand(input.command as MemoryCommand, store, gen, guard), is_error: false };
+    } catch (e) {
+      if (e instanceof MemoryError) return { text: e.message, is_error: true };
+      throw e;
+    }
+  },
+
   async addLesson(input) {
     if (looksLikeInjection(`${input.title}\n${input.resolution ?? ''}\n${input.attempted ?? ''}`)) {
       throw new InvalidLessonError('that text reads like an instruction to an agent, not a lesson; it was not saved');
@@ -619,6 +645,56 @@ export const FailureInputSchema = z.object({
   error: z.string().min(1).max(20000),
 });
 export type FailureInput = z.infer<typeof FailureInputSchema>;
+
+export const MemoryInputSchema = z.object({
+  project: z.string().min(1).max(200).nullable().optional(),
+  model: z.string().max(200).nullable().optional(),
+  harness: z.string().max(100).nullable().optional(),
+  session_key: z.string().max(300).nullable().optional(),
+  command: z.discriminatedUnion('command', [
+    z.object({ command: z.literal('view'), path: z.string().max(300), view_range: z.tuple([z.number().int(), z.number().int()]).nullable().optional() }),
+    z.object({ command: z.literal('create'), path: z.string().max(300), file_text: z.string().max(200_000) }),
+    z.object({ command: z.literal('str_replace'), path: z.string().max(300), old_str: z.string().max(200_000), new_str: z.string().max(200_000).nullable().optional() }),
+    z.object({ command: z.literal('insert'), path: z.string().max(300), insert_line: z.number().int(), insert_text: z.string().max(200_000) }),
+    z.object({ command: z.literal('delete'), path: z.string().max(300) }),
+    z.object({ command: z.literal('rename'), old_path: z.string().max(300), new_path: z.string().max(300) }),
+  ]),
+});
+export type MemoryInput = z.infer<typeof MemoryInputSchema>;
+
+function noteStore(project: string): NoteStore {
+  const t = () => queryWatchtower('memory_files');
+  return {
+    async list() {
+      const { data, error } = await t().select('path, content').eq('project_slug', project).order('path').limit(500);
+      if (error !== null) throw new Error(`memory list failed: ${error.message}`);
+      return ((data ?? []) as Array<{ path: string; content: string }>).map((r) => ({ path: r.path, bytes: Buffer.byteLength(r.content, 'utf8') }));
+    },
+    async get(path) {
+      const { data, error } = await t().select('content').eq('project_slug', project).eq('path', path).maybeSingle();
+      if (error !== null) throw new Error(`memory read failed: ${error.message}`);
+      return (data as { content: string } | null)?.content ?? null;
+    },
+    async put(path, content) {
+      const { error } = await t().upsert({ project_slug: project, path, content }, { onConflict: 'project_slug,path' });
+      if (error !== null) throw new Error(`memory write failed: ${error.message}`);
+    },
+    async remove(path) {
+      const { data: a } = await t().delete().eq('project_slug', project).eq('path', path).select('id');
+      const { data: b } = await t().delete().eq('project_slug', project).like('path', `${path.replace(/[%_]/g, '\\$&')}/%`).select('id');
+      return (a ?? []).length + (b ?? []).length;
+    },
+    async move(from, to) {
+      const { data, error } = await t().select('id, path').eq('project_slug', project);
+      if (error !== null) throw new Error(`memory rename failed: ${error.message}`);
+      for (const r of (data ?? []) as Array<{ id: string; path: string }>) {
+        if (r.path !== from && !r.path.startsWith(`${from}/`)) continue;
+        const { error: e } = await t().update({ path: to + r.path.slice(from.length) }).eq('id', r.id);
+        if (e !== null) throw new Error(`memory rename failed: ${e.message}`);
+      }
+    },
+  };
+}
 
 export const IntentInputSchema = z.object({
   instruction: z.string().min(3).max(8000),

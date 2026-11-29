@@ -10,7 +10,7 @@
 
 import type { RecalledLesson, RecalledSession } from '../brain/brief.js';
 import type { FailureMode } from '../brain/failure.js';
-import type { BrainApi, FailureInput, IntentInput, LessonEvidence, ProposalRow, LessonPatch, NewLesson, ProfileInput, RecallInput, TurnHit, TurnSearch } from '../brain/service.js';
+import type { BrainApi, FailureInput, IntentInput, LessonEvidence, MemoryInput, ProposalRow, LessonPatch, NewLesson, ProfileInput, RecallInput, TurnHit, TurnSearch } from '../brain/service.js';
 import type { IntentPack } from '../brain/intent.js';
 import type { Skill } from '../brain/skills.js';
 import type { Digest } from '../brain/digest.js';
@@ -68,6 +68,7 @@ export function httpBrain(baseUrl = process.env.WATCHTOWER_URL ?? DEFAULT_WATCHT
     proposeConsolidation: (project: string | null) => call<{ proposals: ProposalRow[] }>('POST', '/api/consolidate', { project }).then((r) => r.proposals),
     proposals: (status: string) => call<{ proposals: ProposalRow[] }>('GET', `/api/proposals${qs({ status })}`).then((r) => r.proposals),
     decideProposal: (id: string, decision: 'apply' | 'reject') => call<{ id: string; status: string; kept?: string }>('POST', `/api/proposals/${encodeURIComponent(id)}/${decision}`, {}),
+    memory: (i: MemoryInput) => call<{ text: string; is_error: boolean }>('POST', '/api/memory', i),
     intent: (i: IntentInput) => call<{ pack: IntentPack; markdown: string }>('POST', '/api/intent', i),
     evidence: (id: string) => call<LessonEvidence>('GET', `/api/lessons/${encodeURIComponent(id)}/evidence`),
     markStale: (ids: string[], reason: string) => call<{ marked: number }>('POST', '/api/lessons/stale', { ids, reason }),

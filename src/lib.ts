@@ -24,3 +24,5 @@ export { parseExport, detectSource, toPayloads, type ImportSource, type Imported
 export { readSpool, spoolToPayloads, isRealFailure, type SpoolLine } from './cli/terminal.js';
 export { httpBrain } from './mcp/client.js';
 export { WATCHTOWER_VERSION } from './version.js';
+export { watchtowerMemory, type MemoryContext } from './brain/memory-handlers.js';
+export { runMemoryCommand, safePath as memoryPath, MemoryError, type MemoryCommand, type NoteStore } from './brain/memory-tool.js';

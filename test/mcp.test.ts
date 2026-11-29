@@ -41,6 +41,9 @@ const fake: BrainApi = {
   },
   async setProfile(p) { return { ...p, presentation: p.presentation ?? 'full', holdout: p.holdout ?? 0.15 } as never; },
   async gatingReport(days) { return { days, rows: [], decisions: [], profiles: [] }; },
+  async memory() {
+    return { text: '', is_error: false };
+  },
   async digest(project, days) {
     return { days, project, sessions: 3, by_source: { claude_code: 2, codex: 1 }, by_project: {}, solved: [{ title: 'TypeError: boom', resolution: 'pin zod', project: 'repo', hours_to_fix: 2 }], new_errors: [], regressions: [], struggles: [], median_hours_to_fix: 2, turns: { code: 10, idea: 2 }, ideas: [{ text: 'What if lessons could vote?', at: '2026-11-20T10:00:00Z', source: 'claude_ai', project: null }], plans: [], toolchain: [] };
   },

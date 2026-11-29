@@ -453,6 +453,25 @@ that origin to `WATCHTOWER_ALLOWED_ORIGINS` so its writes are accepted.
 - `watchtower consolidate` proposes merges of lessons that say the same thing (same project and kind, near-identical wording). Nothing changes until you apply one with `--apply ID|all`. Applying moves the evidence to the kept lesson and marks the rest superseded, never deleted. A merged-away wording that recurs adds evidence to the kept lesson.
 - `watchtower export-skills --write` writes compact `SKILL.md` files (Agent Skills format; `.agents/skills`, or `--target claude|copilot`). It writes one only for a procedure the evidence verified: the command failed, specific steps ran, and it passed, in 3+ sessions or approved by you. Generated skills whose evidence no longer qualifies are removed; hand-written skills are never touched.
 
+## Anthropic's memory tool, backed by Watchtower
+
+Claude's [memory tool](https://platform.claude.com/docs/en/agents-and-tools/tool-use/memory-tool) (`memory_20250818`) is a client-side tool: your code serves six commands (`view`, `create`, `str_replace`, `insert`, `delete`, `rename`) over a `/memories` directory. Watchtower can be that directory:
+
+| Path | What it is |
+|---|---|
+| `/memories/BRIEF.md` | the brief, gated for the calling model (`watchtower gating`). The API tells the model to view its memory first, so this is what it reads. |
+| `/memories/lessons/*.md` | one read-only file per lesson, with status, sessions and the fix |
+| `/memories/notes/**` | the agent's own notes, stored per project, redacted, with the injection check |
+
+```ts
+import { betaMemoryTool } from '@anthropic-ai/sdk/helpers/beta/memory';
+import { httpBrain, watchtowerMemory } from '@braintied/watchtower-capture';
+
+const memory = betaMemoryTool(watchtowerMemory(httpBrain(), { project: 'my-repo', model }));
+```
+
+Paths outside `/memories` (including URL-encoded `..`) are refused, generated files are read-only, and writes from a browser origin are refused like every other write. Notes stay notes: they never become lessons or rules on their own, because self-written memory is what hurt in the benchmarks. Any other agent can use the same store through `POST /api/memory` (`{project, model, command: {...}}`), which returns `{text, is_error}`.
+
 ## Intent: from a short request to a brief
 
 You say "make the checkout tests reliable". Watchtower knows what the words leave out, and assembles it into a task brief any agent can act on:
@@ -763,6 +782,7 @@ streaming reducer that drops successful tool output) and
 | DELETE | `/api/sessions/:session_key` | Forget a session |
 | GET | `/api/rules?project=&target=markdown\|cursor` | The rules block |
 | GET | `/api/digest?project=&days=&format=json\|markdown` | The digest |
+| POST | `/api/memory` | One memory-tool command: `{project, model?, command: {command: "view", path: "/memories"}}` → `{text, is_error}` |
 | GET | `/board` | The board |
 | POST | `/mcp` | MCP over Streamable HTTP |
 | GET/POST/PUT | `/api/inngest` | Where the local Inngest finds the analyzer functions |
@@ -778,6 +798,7 @@ In schema `watchtower` (`migrations/001_init.sql`, `002_brain.sql`):
 | `lesson_sightings` | Which sessions saw which lesson: the evidence trail |
 | `turns` | Every turn: `role`, `category`, `categories`, `confidence`, `classified_by`, redacted `text`, `occurred_at`, full-text `search` |
 | `session_chunks` | Embedded transcript slices, written only by the optional analyzer |
+| `memory_files` | Notes written through the memory tool (`/memories/notes/**`), per project, redacted |
 | `schema_migrations` | Which migration files have been applied |
 
 SQL functions, callable through PostgREST: `record_lessons`,
