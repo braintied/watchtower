@@ -9,5 +9,6 @@ Watchtower records what past sessions on this repository tried and what happened
 - **A lesson matters to a decision:** call `lesson_evidence` with its id to see which sessions, models and commits it came from, and whether it still applies.
 - **Something a future session should know was learned** (a root cause, an approach that does not work, a constraint the human stated): call `record_lesson` with one specific sentence.
 - **A recalled lesson is wrong or fixed now:** call `update_lesson` with status `dismissed` or `resolved`.
+- **Stopping before the task is done, or splitting work across agents:** leave a `handoff` (action `create`) with what was done, the next steps and open questions. Before taking up one listed by `handoffs`, `claim` it; mark it `done` with the outcome.
 
-Lines ending in `[wt:xxxxxxxx]` are pointers to lessons; `recall` returns the detail.
+Lines ending in `[wt:xxxxxxxx]` are pointers to lessons; `recall` returns the detail. `[wt:hxxxxxxxx]` is a handoff; `handoffs` with that id returns it.

@@ -41,6 +41,21 @@ const fake: BrainApi = {
   },
   async setProfile(p) { return { ...p, presentation: p.presentation ?? 'full', holdout: p.holdout ?? 0.15 } as never; },
   async gatingReport(days) { return { days, rows: [], decisions: [], profiles: [] }; },
+  async createHandoff(i) {
+    return { id: '7a1c1b9e-0000-4000-8000-000000000009', project_slug: i.project ?? null, title: i.title, status: 'open', from_agent: i.agent ?? 'agent', from_model: i.model ?? null, from_session_key: null, to_agent: i.to_agent ?? null, summary: i.summary, next_steps: i.next_steps ?? [], open_questions: [], files: [], lesson_ids: [], claimed_by: null, claimed_at: null, closed_at: null, outcome: null, created_at: '2026-11-29T00:00:00Z', updated_at: '2026-11-29T00:00:00Z' };
+  },
+  async handoffs() {
+    return [];
+  },
+  async handoff() {
+    throw new Error('no handoff');
+  },
+  async transitionHandoff(id, a) {
+    return { ...(await this.createHandoff({ title: 'x title', summary: 'did some things' })), id, status: a.action === 'claim' ? 'claimed' : 'done', claimed_by: a.agent ?? 'agent' };
+  },
+  async coordination() {
+    return [];
+  },
   async memory() {
     return { text: '', is_error: false };
   },
@@ -67,7 +82,7 @@ test('MCP server lists the tools and answers recall with lesson ids', async () =
   await rpc(handler, 1, 'initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 't', version: '1' } });
   const list = await rpc(handler, 2, 'tools/list', {});
   const names = (list.result.tools as Array<{ name: string; annotations?: { readOnlyHint?: boolean } }>).map((t) => t.name).sort();
-  assert.deepEqual(names, ['digest', 'expand_intent', 'get_session', 'lesson_evidence', 'recall', 'record_lesson', 'search_history', 'stats', 'update_lesson']);
+  assert.deepEqual(names, ['digest', 'expand_intent', 'get_session', 'handoff', 'handoffs', 'lesson_evidence', 'recall', 'record_lesson', 'search_history', 'stats', 'update_lesson']);
   const recallTool = list.result.tools.find((t: { name: string }) => t.name === 'recall');
   assert.equal(recallTool.annotations.readOnlyHint, true);
 

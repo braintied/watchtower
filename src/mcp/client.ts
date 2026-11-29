@@ -10,8 +10,9 @@
 
 import type { RecalledLesson, RecalledSession } from '../brain/brief.js';
 import type { FailureMode } from '../brain/failure.js';
-import type { BrainApi, FailureInput, IntentInput, LessonEvidence, MemoryInput, ProposalRow, LessonPatch, NewLesson, ProfileInput, RecallInput, TurnHit, TurnSearch } from '../brain/service.js';
+import type { BrainApi, FailureInput, HandoffAction, HandoffInput, IntentInput, LessonEvidence, LogEntry, MemoryInput, ProposalRow, LessonPatch, NewLesson, ProfileInput, RecallInput, TurnHit, TurnSearch } from '../brain/service.js';
 import type { IntentPack } from '../brain/intent.js';
+import type { Handoff } from '../brain/handoff.js';
 import type { Skill } from '../brain/skills.js';
 import type { Digest } from '../brain/digest.js';
 import type { Decision, Profile, ReportRow } from '../brain/gating.js';
@@ -51,7 +52,7 @@ export function httpBrain(baseUrl = process.env.WATCHTOWER_URL ?? DEFAULT_WATCHT
         'GET',
         `/api/recall${qs({ project: i.project, q: i.query, limit: i.limit, include_resolved: i.include_resolved, files: i.files?.join(',') })}`,
       ),
-    brief: (i) => call<string>('GET', `/api/brief${qs({ project: i.project, q: i.query, reason: i.reason, max_chars: i.max_chars, limit: i.limit, files: i.files?.join(','), rule_ids: i.known_rule_ids?.join(','), session_key: i.session_key, model: i.model, harness: i.harness })}`, undefined, true),
+    brief: (i) => call<string>('GET', `/api/brief${qs({ project: i.project, q: i.query, reason: i.reason, max_chars: i.max_chars, limit: i.limit, files: i.files?.join(','), rule_ids: i.known_rule_ids?.join(','), session_key: i.session_key, model: i.model, harness: i.harness, agent_type: i.agent_type })}`, undefined, true),
     digest: (project: string | null, days: number) => call<Digest>('GET', `/api/digest${qs({ project, days })}`),
     addLesson: (i: NewLesson) => call<{ id: string }>('POST', '/api/lessons', i),
     updateLesson: (id: string, p: LessonPatch) => call<{ id: string; status: string }>('PATCH', `/api/lessons/${encodeURIComponent(id)}`, p),
@@ -68,6 +69,20 @@ export function httpBrain(baseUrl = process.env.WATCHTOWER_URL ?? DEFAULT_WATCHT
     proposeConsolidation: (project: string | null) => call<{ proposals: ProposalRow[] }>('POST', '/api/consolidate', { project }).then((r) => r.proposals),
     proposals: (status: string) => call<{ proposals: ProposalRow[] }>('GET', `/api/proposals${qs({ status })}`).then((r) => r.proposals),
     decideProposal: (id: string, decision: 'apply' | 'reject') => call<{ id: string; status: string; kept?: string }>('POST', `/api/proposals/${encodeURIComponent(id)}/${decision}`, {}),
+    createHandoff: (i: HandoffInput) => call<Handoff>('POST', '/api/handoffs', i),
+    handoffs: async (project: string | null, status?: string | null) => {
+      const q = new URLSearchParams();
+      if (project !== null) q.set('project', project);
+      if (status !== undefined && status !== null) q.set('status', status);
+      return (await call<{ handoffs: Handoff[] }>('GET', `/api/handoffs?${q}`)).handoffs;
+    },
+    handoff: (id: string) => call<{ handoff: Handoff; log: LogEntry[] }>('GET', `/api/handoffs/${encodeURIComponent(id)}`),
+    transitionHandoff: (id: string, a: HandoffAction) => call<Handoff>('POST', `/api/handoffs/${encodeURIComponent(id)}/actions`, a),
+    coordination: async (project: string | null, limit: number) => {
+      const q = new URLSearchParams({ limit: String(limit) });
+      if (project !== null) q.set('project', project);
+      return (await call<{ log: LogEntry[] }>('GET', `/api/coordination?${q}`)).log;
+    },
     memory: (i: MemoryInput) => call<{ text: string; is_error: boolean }>('POST', '/api/memory', i),
     intent: (i: IntentInput) => call<{ pack: IntentPack; markdown: string }>('POST', '/api/intent', i),
     evidence: (id: string) => call<LessonEvidence>('GET', `/api/lessons/${encodeURIComponent(id)}/evidence`),

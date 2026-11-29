@@ -12,7 +12,8 @@
 
 import { Hono, type Context } from 'hono';
 import { z } from 'zod';
-import { brain, FailureInputSchema, IntentInputSchema, MemoryInputSchema, InvalidLessonError, LessonPatchSchema, NewLessonSchema, NotFoundError, ProfileInputSchema, TurnSearchSchema } from '../brain/service.js';
+import { renderHandoff } from '../brain/handoff.js';
+import { brain, ConflictError, HandoffActionSchema, HandoffInputSchema, FailureInputSchema, IntentInputSchema, MemoryInputSchema, InvalidLessonError, LessonPatchSchema, NewLessonSchema, NotFoundError, ProfileInputSchema, TurnSearchSchema } from '../brain/service.js';
 import { TURN_CATEGORIES } from '../brain/classify.js';
 import { renderBrief } from '../brain/brief.js';
 import { renderDigest } from '../brain/digest.js';
@@ -38,6 +39,7 @@ function intParam(c: Context, name: string, min: number, max: number): number | 
 function fail(c: Context, err: unknown): Response {
   if (err instanceof NotFoundError) return c.json({ error: err.message }, 404);
   if (err instanceof InvalidLessonError) return c.json({ error: err.message }, 422);
+  if (err instanceof ConflictError) return c.json({ error: err.message }, 409);
   const message = err instanceof Error ? err.message : String(err);
   logger.error({ path: c.req.path, error: message }, '[Watchtower/API] Request failed');
   return c.json({ error: 'Request failed', detail: message }, 500);
@@ -92,6 +94,7 @@ export function brainRoutes(): Hono {
         session_key: param(c, 'session_key'),
         model: param(c, 'model'),
         harness: param(c, 'harness'),
+        agent_type: param(c, 'agent_type'),
       });
       return c.text(md, 200, { 'Content-Type': 'text/markdown; charset=utf-8' });
     } catch (err) {
@@ -178,6 +181,54 @@ export function brainRoutes(): Hono {
   // Anthropic's memory tool, backed by Watchtower. Writes carry the same
   // redaction and injection check as lessons, and browser origins are
   // refused by rejectCrossOrigin like every other write.
+  // Handoffs between agents: one record per task, atomic claims, and an
+  // append-only coordination log. Text is redacted and injection-checked.
+  api.post('/handoffs', async (c) => {
+    const parsed = HandoffInputSchema.safeParse(await readJson(c));
+    if (!parsed.success) return c.json({ error: 'Validation failed', issues: z.treeifyError(parsed.error) }, 400);
+    try {
+      return c.json(await brain.createHandoff(parsed.data), 201);
+    } catch (err) {
+      return fail(c, err);
+    }
+  });
+
+  api.get('/handoffs', async (c) => {
+    try {
+      return c.json({ handoffs: await brain.handoffs(param(c, 'project'), param(c, 'status') ?? 'active') });
+    } catch (err) {
+      return fail(c, err);
+    }
+  });
+
+  api.get('/handoffs/:id', async (c) => {
+    try {
+      const r = await brain.handoff(c.req.param('id'));
+      if (param(c, 'format') === 'markdown') return c.text(renderHandoff(r.handoff, r.log), 200, { 'Content-Type': 'text/markdown; charset=utf-8' });
+      return c.json(r);
+    } catch (err) {
+      return fail(c, err);
+    }
+  });
+
+  api.post('/handoffs/:id/actions', async (c) => {
+    const parsed = HandoffActionSchema.safeParse(await readJson(c));
+    if (!parsed.success) return c.json({ error: 'Validation failed', issues: z.treeifyError(parsed.error) }, 400);
+    try {
+      return c.json(await brain.transitionHandoff(c.req.param('id'), parsed.data));
+    } catch (err) {
+      return fail(c, err);
+    }
+  });
+
+  api.get('/coordination', async (c) => {
+    try {
+      return c.json({ log: await brain.coordination(param(c, 'project'), intParam(c, 'limit', 1, 500) ?? 100) });
+    } catch (err) {
+      return fail(c, err);
+    }
+  });
+
   api.post('/memory', async (c) => {
     const parsed = MemoryInputSchema.safeParse(await readJson(c));
     if (!parsed.success) return c.json({ error: 'Validation failed', issues: z.treeifyError(parsed.error) }, 400);

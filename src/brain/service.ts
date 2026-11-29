@@ -18,6 +18,7 @@ import { proposeMerges, type ConsolidationLesson } from './consolidate.js';
 import { buildSkills, type Skill } from './skills.js';
 import { failureKey, failureMode, failureNote, type FailureLesson, type FailureMode } from './failure.js';
 import { getLlm } from '../providers/llm.js';
+import { agentLabel, HandoffRejected, prepareHandoff, renderHandoffSection, type Handoff } from './handoff.js';
 import { lessonBody, lessonFileName, MemoryError, runMemoryCommand, type MemoryCommand, type NoteStore } from './memory-tool.js';
 import type { LessonCandidate } from './extract.js';
 import { fingerprintText } from './fingerprint.js';
@@ -52,6 +53,9 @@ export const NewLessonSchema = z.object({
   session_key: z.string().max(300).optional(),
   /** "native": imported from a tool's own memory (e.g. Claude Code auto memory). Not settable through MCP. */
   origin: z.enum(['agent', 'native']).optional(),
+  /** Who wrote it: an agent label (claude-code, codex, a subagent type) and its model. */
+  agent: z.string().max(60).optional(),
+  model: z.string().max(200).optional(),
 });
 export type NewLesson = z.infer<typeof NewLessonSchema>;
 
@@ -103,7 +107,7 @@ export interface RecallResult {
 
 export interface BrainApi {
   recall(input: RecallInput): Promise<RecallResult>;
-  brief(input: RecallInput & { reason?: string; max_chars?: number; known_rule_ids?: string[]; session_key?: string | null; model?: string | null; harness?: string | null; native_memory?: string[] }): Promise<string>;
+  brief(input: RecallInput & { agent_type?: string | null; reason?: string; max_chars?: number; known_rule_ids?: string[]; session_key?: string | null; model?: string | null; harness?: string | null; native_memory?: string[] }): Promise<string>;
   addLesson(input: NewLesson): Promise<{ id: string }>;
   updateLesson(id: string, patch: LessonPatch): Promise<{ id: string; status: string }>;
   getSession(key: string): Promise<Record<string, unknown> | null>;
@@ -126,6 +130,11 @@ export interface BrainApi {
   gatingReport(days: number): Promise<{ days: number; rows: ReportRow[]; decisions: Decision[]; profiles: Profile[] }>;
   digest(project: string | null, days: number): Promise<Digest>;
   memory(input: MemoryInput): Promise<{ text: string; is_error: boolean }>;
+  createHandoff(input: HandoffInput): Promise<Handoff>;
+  handoffs(project: string | null, status?: string | null): Promise<Handoff[]>;
+  handoff(id: string): Promise<{ handoff: Handoff; log: LogEntry[] }>;
+  transitionHandoff(id: string, input: HandoffAction): Promise<Handoff>;
+  coordination(project: string | null, limit: number): Promise<LogEntry[]>;
 }
 
 async function embedQuery(text: string | null | undefined): Promise<{ vector: string; model: string } | null> {
@@ -268,7 +277,16 @@ export const brain: BrainApi = {
         }),
       ).catch((err) => logger.warn({ error: err instanceof Error ? err.message : String(err) }, '[Watchtower/Brain] Could not log injections'));
     }
-    return actual.text;
+    let text = actual.text;
+    if (res.project !== null && reason !== 'prompt' && reason !== 'query') {
+      // Work other agents left unfinished. Attributed records, not lessons:
+      // not gated per model, and at most three lines.
+      const hs = await this.handoffs(res.project, 'active').catch(() => [] as Handoff[]);
+      const reader = input.agent_type ?? null;
+      const section = renderHandoffSection(hs, { reader: reader !== null && reader !== '' ? agentLabel(reader) : null });
+      if (section !== '' && text.length + section.length + 2 <= budget) text = text === '' ? section : `${text}\n\n${section}`;
+    }
+    return text;
   },
 
   async profiles() {
@@ -469,6 +487,71 @@ export const brain: BrainApi = {
     return { days, rows, decisions: decide(rows), profiles: await loadProfiles(true) };
   },
 
+  async createHandoff(input) {
+    let prepared;
+    try {
+      prepared = prepareHandoff(input, cleanText);
+    } catch (e) {
+      if (e instanceof HandoffRejected) throw new InvalidLessonError(e.message);
+      throw e;
+    }
+    const row = {
+      project_slug: input.project ?? null,
+      ...prepared,
+      from_agent: agentLabel(input.agent),
+      from_model: input.model ?? null,
+      from_session_key: input.session_key ?? null,
+    };
+    const { data, error } = await queryWatchtower('handoffs').insert(row).select(HANDOFF_COLS).single();
+    if (error !== null) throw new Error(`create handoff failed: ${error.message}`);
+    return data as Handoff;
+  },
+
+  async handoffs(project, status) {
+    let q = queryWatchtower('handoffs').select(HANDOFF_COLS).order('created_at', { ascending: false }).limit(100);
+    if (project !== null) q = q.eq('project_slug', project);
+    if (status !== undefined && status !== null && status !== 'all') q = status === 'active' ? q.in('status', ['open', 'claimed']) : q.eq('status', status);
+    const { data, error } = await q;
+    if (error !== null) throw new Error(`list handoffs failed: ${error.message}`);
+    return (data ?? []) as Handoff[];
+  },
+
+  async handoff(idOrShort) {
+    const id = await resolveHandoffId(idOrShort);
+    const { data, error } = await queryWatchtower('handoffs').select(HANDOFF_COLS).eq('id', id).maybeSingle();
+    if (error !== null) throw new Error(`read handoff failed: ${error.message}`);
+    if (data === null) throw new NotFoundError(`no handoff ${idOrShort}`);
+    const { data: log } = await queryWatchtower('coordination_log').select('*').eq('handoff_id', id).order('id', { ascending: true }).limit(200);
+    return { handoff: data as Handoff, log: (log ?? []) as LogEntry[] };
+  },
+
+  async transitionHandoff(idOrShort, input) {
+    const id = await resolveHandoffId(idOrShort);
+    if (input.text !== undefined && looksLikeInjection(input.text)) throw new InvalidLessonError('that text reads like an instruction to an agent, not a record of work; it was not saved');
+    const { data, error } = await rpcWatchtower('transition_handoff', {
+      p_id: id,
+      p_action: input.action,
+      p_actor: agentLabel(input.agent),
+      p_model: input.model ?? null,
+      p_session_key: input.session_key ?? null,
+      p_text: input.text === undefined ? null : cleanText(input.text),
+    });
+    if (error !== null) {
+      if (error.code === 'P0002') throw new NotFoundError(error.message);
+      if (error.code === 'P0001') throw new ConflictError(error.message);
+      throw new Error(`handoff ${input.action} failed: ${error.message}`);
+    }
+    return data as Handoff;
+  },
+
+  async coordination(project, limit) {
+    let q = queryWatchtower('coordination_log').select('*').order('id', { ascending: false }).limit(Math.min(Math.max(limit, 1), 500));
+    if (project !== null) q = q.eq('project_slug', project);
+    const { data, error } = await q;
+    if (error !== null) throw new Error(`coordination log failed: ${error.message}`);
+    return (data ?? []) as LogEntry[];
+  },
+
   async memory(input) {
     const project = input.project ?? null;
     const store = noteStore(project ?? '');
@@ -531,7 +614,12 @@ export const brain: BrainApi = {
     q = project === null ? q.is('project_slug', null) : q.eq('project_slug', project);
     const { data, error } = await q.single();
     if (error !== null) throw new Error(`add lesson failed: ${error.message}`);
-    return { id: (data as { id: string }).id };
+    const id = (data as { id: string }).id;
+    if (input.agent !== undefined || input.model !== undefined) {
+      // The first author keeps the credit.
+      await queryWatchtower('lessons').update({ agent_name: agentLabel(input.agent), agent_model: input.model ?? null }).eq('id', id).is('agent_name', null);
+    }
+    return { id };
   },
 
   async updateLesson(id, patch) {
@@ -645,6 +733,60 @@ export const FailureInputSchema = z.object({
   error: z.string().min(1).max(20000),
 });
 export type FailureInput = z.infer<typeof FailureInputSchema>;
+
+export const HandoffInputSchema = z.object({
+  project: z.string().min(1).max(200).nullable().optional(),
+  title: z.string().min(4).max(300),
+  summary: z.string().min(8).max(8000),
+  next_steps: z.array(z.string().max(500)).max(10).optional(),
+  open_questions: z.array(z.string().max(500)).max(10).optional(),
+  files: z.array(z.string().max(300)).max(30).optional(),
+  lesson_ids: z.array(z.string().max(40)).max(20).optional(),
+  to_agent: z.string().max(60).nullable().optional(),
+  agent: z.string().max(60).optional(),
+  model: z.string().max(200).nullable().optional(),
+  session_key: z.string().max(300).nullable().optional(),
+});
+export type HandoffInput = z.infer<typeof HandoffInputSchema>;
+
+export const HandoffActionSchema = z.object({
+  action: z.enum(['claim', 'release', 'done', 'cancel', 'note']),
+  agent: z.string().max(60).optional(),
+  model: z.string().max(200).nullable().optional(),
+  session_key: z.string().max(300).nullable().optional(),
+  text: z.string().max(4000).optional(),
+});
+export type HandoffAction = z.infer<typeof HandoffActionSchema>;
+
+export interface LogEntry {
+  id: number;
+  project_slug: string | null;
+  handoff_id: string | null;
+  kind: string;
+  actor: string;
+  model: string | null;
+  session_key: string | null;
+  text: string | null;
+  at: string;
+}
+
+export class ConflictError extends Error {}
+
+const HANDOFF_COLS = 'id, project_slug, title, status, from_agent, from_model, from_session_key, to_agent, summary, next_steps, open_questions, files, lesson_ids, claimed_by, claimed_at, closed_at, outcome, created_at, updated_at';
+const cleanText = (t: string) => stripInvisible(redactSecrets(t).redacted);
+
+/** A full uuid, or the 8-character [wt:hXXXXXXXX] form. */
+async function resolveHandoffId(idOrShort: string): Promise<string> {
+  const v = idOrShort.trim().replace(/^\[?wt:/, '').replace(/\]$/, '').replace(/^h(?=[0-9a-f]{8}$)/i, '').toLowerCase();
+  if (/^[0-9a-f-]{36}$/.test(v)) return v;
+  if (!/^[0-9a-f]{8}$/.test(v)) throw new NotFoundError(`no handoff ${idOrShort}`);
+  // The first 8 hex digits of a uuid are its first group.
+  const { data, error } = await queryWatchtower('handoffs').select('id').gte('id', `${v}-0000-0000-0000-000000000000`).lte('id', `${v}-ffff-ffff-ffff-ffffffffffff`).limit(2);
+  if (error !== null) throw new Error(`handoff lookup failed: ${error.message}`);
+  const rows = (data ?? []) as Array<{ id: string }>;
+  if (rows.length !== 1) throw new NotFoundError(rows.length === 0 ? `no handoff ${idOrShort}` : `${idOrShort} is ambiguous; use the full id`);
+  return rows[0]!.id;
+}
 
 export const MemoryInputSchema = z.object({
   project: z.string().min(1).max(200).nullable().optional(),

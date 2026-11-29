@@ -202,6 +202,8 @@ Claude Code session mid-task can search it:
 | `digest` | What happened over a period: solved (with time to fix), regressions, struggles, toolchain errors, ideas and plans |
 | `expand_intent` | A task brief for a request: your preferences, earlier ideas and plans, pitfalls, verification commands, open questions |
 | `lesson_evidence` | Where a lesson came from: sessions, tools, models, commits |
+| `handoffs` | Unfinished work other agents left: list, or one in full with its log |
+| `handoff` | Leave work for the next agent (`create`), or `claim`, `release`, `note`, `done`, `cancel` one |
 | `stats` | Counts: sessions, lessons, open and solved errors, regressions |
 
 Over stdio (the MCP process needs the server URL, never database
@@ -471,6 +473,18 @@ const memory = betaMemoryTool(watchtowerMemory(httpBrain(), { project: 'my-repo'
 ```
 
 Paths outside `/memories` (including URL-encoded `..`) are refused, generated files are read-only, and writes from a browser origin are refused like every other write. Notes stay notes: they never become lessons or rules on their own, because self-written memory is what hurt in the benchmarks. Any other agent can use the same store through `POST /api/memory` (`{project, model, command: {...}}`), which returns `{text, is_error}`.
+
+## Handoffs: work left between agents
+
+Agents now run as many short sessions and subagents. The seam between them is where work gets lost: a shared notes file gets overwritten, and the next agent starts cold. A **handoff** is one record per piece of unfinished work. It holds what was done, the next steps, open questions, files, related lessons, and who left it (agent, model, session).
+
+- **Leaving one.** The `handoff` MCP tool (`create`), `POST /api/handoffs`, or `watchtower handoff create --title … --summary …`.
+- **Finding one.** Open handoffs appear in the brief at session start, attributed and at most three. A handoff addressed to a subagent type (`to_agent`) is shown to that subagent and not to others.
+- **Claiming one.** Claims are atomic: when two agents claim at once, one wins and the other gets 409. A claim older than 24 hours can be taken over. Only the claimer can release or finish it.
+- **The log.** Every change is an entry in an append-only coordination log (`watchtower handoff log`, `GET /api/coordination`).
+- **Safety.** Text is redacted and refused if it reads like an instruction to an agent, because the next agent reads it. It is shown as another agent's account, not as orders.
+- **Attribution.** `record_lesson` takes `agent` and `model`, and the lesson keeps its first author.
+- **Forgetting.** Forgetting a session forgets the handoffs it left.
 
 ## Telemetry in: the OpenTelemetry receiver
 
@@ -840,6 +854,8 @@ streaming reducer that drops successful tool output) and
 | GET | `/.well-known/oauth-protected-resource/mcp`, `/.well-known/oauth-authorization-server` | OAuth discovery (with `WATCHTOWER_PUBLIC_URL`) |
 | GET/POST | `/oauth/authorize`, POST `/oauth/token`, `/oauth/register`, `/oauth/revoke` | OAuth for remote MCP clients |
 | GET/DELETE | `/api/oauth/grants[/:id]` | Approved clients; revoke one |
+| POST/GET | `/api/handoffs`, `/api/handoffs/:id`, POST `/api/handoffs/:id/actions` | Handoffs between agents (`claim`, `release`, `note`, `done`, `cancel`) |
+| GET | `/api/coordination?project=&limit=` | The coordination log |
 | POST | `/v1/logs`, `/v1/traces` | OTLP/HTTP JSON from any agent's telemetry |
 | GET | `/board` | The board |
 | POST | `/mcp` | MCP over Streamable HTTP |
@@ -858,6 +874,7 @@ In schema `watchtower` (`migrations/001_init.sql`, `002_brain.sql`):
 | `session_chunks` | Embedded transcript slices, written only by the optional analyzer |
 | `memory_files` | Notes written through the memory tool (`/memories/notes/**`), per project, redacted |
 | `oauth_clients`, `oauth_grants`, `oauth_codes`, `oauth_tokens` | Remote MCP clients and their grants; codes and tokens as hashes only |
+| `handoffs`, `coordination_log` | Work left between agents; every change to it, append-only |
 | `otel_messages` | Messages rebuilt from agent telemetry: role, redacted text, tool, model, time |
 | `schema_migrations` | Which migration files have been applied |
 

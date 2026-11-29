@@ -28,6 +28,7 @@ import { discoverMemory, toLesson } from '../native/claude-memory.js';
 import { GENERATED_MARKER, renderSkillFile, SKILL_DIRS } from '../brain/skills.js';
 import { formatHookOutput, HOOK_EVENTS, normalizeHookInput, PRE_COMPACT_NOTE, type HookEvent } from './hook.js';
 import { renderDigest } from '../brain/digest.js';
+import { renderHandoff, shortId } from '../brain/handoff.js';
 import { TURN_CATEGORIES } from '../brain/classify.js';
 import { detectSource, parseExport, toPayloads, type ImportSource } from '../importers.js';
 import { httpBrain } from '../mcp/client.js';
@@ -384,7 +385,7 @@ async function cmdHook(a: Args): Promise<void> {
       if (h.prompt === null || h.prompt.length < 20) return;
       context = await withTimeout(api.brief({ project, query: h.prompt.slice(0, 2000), reason: 'prompt', limit: 5, max_chars: 2500, session_key: sessionKey, model: h.model, harness: source }));
     } else if (event === 'subagent-start') {
-      context = await withTimeout(api.brief({ project, reason: 'subagent', limit: 6, max_chars: 2500, session_key: sessionKey, model: h.model, harness: source }));
+      context = await withTimeout(api.brief({ project, reason: 'subagent', limit: 6, max_chars: 2500, session_key: sessionKey, model: h.model, harness: source, agent_type: h.agent_type }));
     } else if (event === 'tool-failure') {
       if (h.error === null) return;
       const r = await withTimeout(api.toolFailure({ project, session_key: sessionKey, model: h.model, harness: source, tool: h.tool, input: h.tool_input, error: h.error }));
@@ -546,6 +547,43 @@ async function cmdExportRules(a: Args): Promise<void> {
   if (plan.targets.length > 0) process.stdout.write('Running agents pick this up after /clear, /compact or a restart.\n');
 }
 
+async function cmdHandoff(a: Args): Promise<void> {
+  const api = httpBrain(BASE, TOKEN);
+  const sub = a._[1] ?? 'list';
+  const id = a._[2];
+  const project = currentProject(a);
+  const agent = flag(a, 'agent') ?? 'human';
+  const out = (s: string): void => void process.stdout.write(s.endsWith('\n') ? s : `${s}\n`);
+  if (sub === 'list') {
+    const hs = await api.handoffs(project, flag(a, 'status') ?? 'active');
+    if (has(a, 'json')) return out(JSON.stringify(hs, null, 2));
+    if (hs.length === 0) return out('No handoffs.');
+    for (const h of hs) out(`h${shortId(h.id)}  ${h.status.padEnd(9)} ${h.title}  (from ${h.from_agent}${h.to_agent !== null ? ` for ${h.to_agent}` : ''}, ${h.created_at.slice(0, 10)}${h.claimed_by !== null && h.status === 'claimed' ? `, claimed by ${h.claimed_by}` : ''})`);
+    return;
+  }
+  if (sub === 'log') {
+    const log = await api.coordination(project, Number(flag(a, 'limit') ?? 50));
+    for (const e of log.reverse()) out(`${e.at.slice(0, 16).replace('T', ' ')}  ${e.actor}${e.model !== null ? ` (${e.model})` : ''} ${e.kind}${e.handoff_id !== null ? ` h${shortId(e.handoff_id)}` : ''}${e.text !== null ? `: ${e.text.replace(/\s+/g, ' ').slice(0, 120)}` : ''}`);
+    return;
+  }
+  if (sub === 'create') {
+    const title = flag(a, 'title');
+    const summary = flag(a, 'summary') ?? (process.stdin.isTTY ? undefined : readFileSync(0, 'utf8').trim());
+    if (title === undefined || summary === undefined || summary === '') die('usage: watchtower handoff create --title "…" --summary "…" (or the summary on stdin) [--next "a;b"] [--questions "a;b"] [--files a,b] [--to AGENT]');
+    const split = (v: string | undefined, sep: string) => (v === undefined ? undefined : v.split(sep).map((x) => x.trim()).filter((x) => x !== ''));
+    const h = await api.createHandoff({ project, title, summary, next_steps: split(flag(a, 'next'), ';'), open_questions: split(flag(a, 'questions'), ';'), files: split(flag(a, 'files'), ','), to_agent: flag(a, 'to') ?? null, agent });
+    return out(has(a, 'json') ? JSON.stringify(h, null, 2) : `h${shortId(h.id)}  ${h.id}`);
+  }
+  if (id === undefined) die(`usage: watchtower handoff ${sub} ID`);
+  if (sub === 'show') {
+    const r = await api.handoff(id);
+    return out(has(a, 'json') ? JSON.stringify(r, null, 2) : renderHandoff(r.handoff, r.log));
+  }
+  if (!['claim', 'release', 'done', 'cancel', 'note'].includes(sub)) die(`unknown handoff command: ${sub}`);
+  const h = await api.transitionHandoff(id, { action: sub as 'claim', agent, text: flag(a, 'text') });
+  out(`h${shortId(h.id)} is now ${h.status}`);
+}
+
 async function cmdConnections(a: Args): Promise<void> {
   const revoke = flag(a, 'revoke');
   const url = revoke !== undefined ? `${BASE}/api/oauth/grants/${encodeURIComponent(revoke)}` : `${BASE}/api/oauth/grants`;
@@ -662,6 +700,7 @@ const HELP = `watchtower ${WATCHTOWER_VERSION}
   export-skills [--target agents|claude|copilot] [--project NAME] [--write] [--dir PATH]   SKILL.md for procedures verified in 3+ sessions
   consolidate [--project NAME|all] [--apply ID|all] [--reject ID]   merge near-duplicate lessons (proposed, then applied by you)
   check [--project NAME] [--dir PATH] [--apply]   find lessons about files that no longer exist
+  handoff [list|show ID|create|claim ID|release ID|done ID|cancel ID|note ID|log] [--project NAME] [--title T --summary S --next "a;b" --to AGENT] [--text T]   work left between agents
   connections [--revoke GRANT_ID] [--all] [--json]   remote MCP clients you approved (claude.ai, Desktop, Claude Code)
   forget SESSION_KEY --yes
   install-shell [--shell zsh|bash]
@@ -710,6 +749,9 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
       return cmdHook(a);
     case 'export-rules':
       return cmdExportRules(a);
+    case 'handoff':
+    case 'handoffs':
+      return cmdHandoff(a);
     case 'connections':
       return cmdConnections(a);
     case 'forget':
