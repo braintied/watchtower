@@ -11,6 +11,10 @@
 
 INPUT=$(cat)
 command -v jq >/dev/null 2>&1 || exit 0
+# As a plugin hook it is always registered; the plugin option turns it on.
+if [ -n "${CLAUDE_PLUGIN_ROOT:-}" ] && [ "${CLAUDE_PLUGIN_OPTION_PROMPT_RECALL:-false}" != "true" ]; then
+  exit 0
+fi
 
 PROMPT=$(printf '%s' "$INPUT" | jq -r '.prompt // ""' 2>/dev/null)
 SESSION_ID=$(printf '%s' "$INPUT" | jq -r '.session_id // .sessionId // ""' 2>/dev/null)

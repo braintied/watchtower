@@ -84,6 +84,25 @@ ERR=$(jq -n -c '{session_id:"abc"}' | WATCHTOWER_SESSION_START_URL="https://ora-
 printf '%s' "$ERR" | grep -q "refusing" || fail "hosted start URL not refused"
 pass "ora-watchtower.fly.dev refused"
 
+# --- The Claude Code plugin's own copies, configured only through plugin options.
+: > "$TMP/requests.jsonl"
+PLUGIN_ENV=(env -u WATCHTOWER_URL -u WATCHTOWER_API_TOKEN -u WATCHTOWER_SESSION_WEBHOOK_URL -u WATCHTOWER_SESSION_START_URL
+  CLAUDE_PLUGIN_ROOT="$ROOT/plugin" CLAUDE_PLUGIN_OPTION_SERVER_URL="http://127.0.0.1:$PORT" CLAUDE_PLUGIN_OPTION_API_TOKEN="plugin-token")
+OUT=$(jq -n -c --arg cwd "$TMP" '{session_id:"plug-1", cwd:$cwd, source:"startup", model:"claude-opus-5-5"}' | "${PLUGIN_ENV[@]}" bash "$ROOT/plugin/hooks/session-track.sh")
+printf '%s' "$OUT" | jq -e '.hookSpecificOutput.additionalContext | test("STUB BRIEF")' >/dev/null || fail "plugin SessionStart: $OUT"
+grep '/webhooks/session-start"' "$TMP/requests.jsonl" | tail -1 | jq -e '.auth == "Bearer plugin-token" and .body.model == "claude-opus-5-5"' >/dev/null || fail "plugin options not used"
+printf '%s' "$IN" | "${PLUGIN_ENV[@]}" bash "$ROOT/plugin/hooks/session-ingest.sh" >/dev/null
+wait_for '/webhooks/session"' || fail "plugin Stop hook did not POST to the configured server"
+OUT=$(jq -n -c --arg cwd "$TMP" '{session_id:"plug-1", cwd:$cwd, agent_type:"general-purpose"}' | "${PLUGIN_ENV[@]}" bash "$ROOT/plugin/hooks/subagent-brief.sh")
+printf '%s' "$OUT" | jq -e '.hookSpecificOutput.hookEventName == "SubagentStart"' >/dev/null || fail "SubagentStart: $OUT"
+grep '/api/brief' "$TMP/requests.jsonl" | tail -1 | jq -e '.url | test("reason=subagent")' >/dev/null || fail "subagent brief reason"
+OUT=$(jq -n -c --arg cwd "$TMP" '{prompt:"why does the login TimeoutError keep happening on CI", cwd:$cwd}' | "${PLUGIN_ENV[@]}" bash "$ROOT/plugin/hooks/prompt-recall.sh")
+[ -z "$OUT" ] || fail "plugin prompt recall ran without the option"
+OUT=$(jq -n -c --arg cwd "$TMP" '{prompt:"why does the login TimeoutError keep happening on CI", cwd:$cwd}' | "${PLUGIN_ENV[@]}" CLAUDE_PLUGIN_OPTION_PROMPT_RECALL=true bash "$ROOT/plugin/hooks/prompt-recall.sh")
+printf '%s' "$OUT" | jq -e '.hookSpecificOutput.hookEventName == "UserPromptSubmit"' >/dev/null || fail "plugin prompt recall with the option on"
+echo '{}' | bash "$ROOT/plugin/hooks/pre-compact.sh" | grep -q '\[wt:xxxxxxxx\]' || fail "PreCompact guidance"
+pass "plugin hooks: options from the plugin config, SubagentStart brief, opt-in prompt recall, PreCompact"
+
 # --- Installed layout: the hooks work from ~/.claude/hooks/watchtower.
 (cd "$ROOT" && npx --no-install tsx scripts/install-hooks.ts --prompt-recall >/dev/null)
 [ -f "$HOME/.claude/hooks/watchtower/lib/refuse-hosted.sh" ] || fail "installer did not copy lib/"

@@ -1,0 +1,16 @@
+{
+  "name": "watchtower",
+  "description": "Watchtower: self-hosted, model-agnostic memory for coding agents.",
+  "owner": {
+    "name": "Braintied",
+    "url": "https://www.braintied.com"
+  },
+  "plugins": [
+    {
+      "name": "watchtower",
+      "source": "./plugin",
+      "description": "Self-hosted memory for coding agents: what past sessions tried, what failed, the error that came back and what worked, across every tool. Your server, your database, no model key.",
+      "version": "9.0.0"
+    }
+  ]
+}

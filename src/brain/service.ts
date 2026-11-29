@@ -206,7 +206,8 @@ export const brain: BrainApi = {
     const searching = input.query !== undefined && input.query !== null && input.query.trim() !== '';
     // After compaction the agent already saw the full brief: re-inject
     // only the top few so the summary keeps what matters.
-    const limit = reason === 'compact' ? 3 : (input.limit ?? 12);
+    // Subagents get a short brief: they are scoped to one task.
+    const limit = reason === 'compact' ? 3 : reason === 'subagent' ? Math.min(input.limit ?? 6, 6) : (input.limit ?? 12);
     const res = await this.recall({
       ...input,
       limit,
@@ -240,7 +241,7 @@ export const brain: BrainApi = {
     const actual = renderBriefDetailed(plan.shown, res.sessions, { ...opts, maxChars: budget });
     if (input.session_key !== undefined && input.session_key !== null) {
       const chars = new Map(actual.rendered.map((r) => [r.id, r.chars]));
-      await logInjections(input.session_key, res.project, input.model ?? null, input.harness ?? null, reason === 'prompt' ? 'prompt' : 'brief',
+      await logInjections(input.session_key, res.project, input.model ?? null, input.harness ?? null, reason === 'prompt' || reason === 'subagent' ? reason : 'brief',
         plan.records.map((r) => {
           const ids = r.arm === 'on' ? r.lesson_ids.filter((id) => chars.has(id)) : r.lesson_ids.filter((id) => wouldRender.has(id));
           return { ...r, lesson_ids: ids, chars: ids.reduce((n, id) => n + (chars.get(id) ?? 0), 0) };

@@ -24,6 +24,8 @@ export const HOOK_FILES = [
   'session-ingest.sh',
   'session-track.sh',
   'prompt-recall.sh',
+  'subagent-brief.sh',
+  'pre-compact.sh',
   'lib/http.sh',
   'lib/project-slug.sh',
   'lib/refuse-hosted.sh',
@@ -33,7 +35,7 @@ export const HOOK_FILES = [
 ];
 
 export interface Registration {
-  event: 'Stop' | 'SessionStart' | 'UserPromptSubmit';
+  event: 'Stop' | 'SessionStart' | 'UserPromptSubmit' | 'SubagentStart' | 'PreCompact';
   script: string;
   timeout: number;
   optIn?: boolean;
@@ -42,6 +44,8 @@ export interface Registration {
 export const REGISTRATIONS: Registration[] = [
   { event: 'Stop', script: 'session-ingest.sh', timeout: 30 },
   { event: 'SessionStart', script: 'session-track.sh', timeout: 10 },
+  { event: 'SubagentStart', script: 'subagent-brief.sh', timeout: 8 },
+  { event: 'PreCompact', script: 'pre-compact.sh', timeout: 5 },
   { event: 'UserPromptSubmit', script: 'prompt-recall.sh', timeout: 5, optIn: true },
 ];
 

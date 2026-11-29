@@ -1,0 +1,43 @@
+{
+  "name": "watchtower",
+  "displayName": "Watchtower",
+  "version": "9.0.0",
+  "description": "Self-hosted memory for coding agents: what past sessions tried, what failed, the error that came back and what worked, across every tool. Your server, your database, no model key.",
+  "author": {
+    "name": "Braintied",
+    "url": "https://www.braintied.com"
+  },
+  "homepage": "https://github.com/braintied/watchtower",
+  "repository": "https://github.com/braintied/watchtower",
+  "license": "Apache-2.0",
+  "privacyPolicyUrl": "https://github.com/braintied/watchtower#this-is-code-it-is-not-our-machines",
+  "keywords": [
+    "memory",
+    "lessons",
+    "recall",
+    "mcp",
+    "self-hosted",
+    "model-agnostic"
+  ],
+  "userConfig": {
+    "server_url": {
+      "title": "Watchtower server URL",
+      "description": "Your own Watchtower server (docker compose up). Never ora-watchtower.fly.dev.",
+      "type": "string",
+      "default": "http://localhost:5003"
+    },
+    "api_token": {
+      "title": "API token",
+      "description": "WATCHTOWER_API_TOKEN of your server, if it has one. Stored in the OS keychain.",
+      "type": "string",
+      "sensitive": true,
+      "required": false
+    },
+    "prompt_recall": {
+      "title": "Recall on every prompt",
+      "description": "Check each prompt against past lessons and add matching ones (off by default).",
+      "type": "boolean",
+      "default": false
+    }
+  }
+}

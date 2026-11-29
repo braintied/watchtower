@@ -38,7 +38,7 @@ fi
 . "$HOOK_LIB/http.sh"
 watchtower_resolve_session_key || true
 
-WEBHOOK_URL="${WATCHTOWER_SESSION_WEBHOOK_URL:-http://localhost:5003/webhooks/session}"
+WEBHOOK_URL="${WATCHTOWER_SESSION_WEBHOOK_URL:-$(watchtower_base_url)/webhooks/session}"
 if watchtower_is_braintied_production "$WEBHOOK_URL"; then
   echo "watchtower: refusing to POST to Braintied production ($WEBHOOK_URL)." >&2
   echo "watchtower: this client is code you run. Point WATCHTOWER_SESSION_WEBHOOK_URL at a host you control." >&2
