@@ -1,85 +1,79 @@
 /**
- * Session Start Webhook — Track Active Claude Code Sessions
+ * Session Start Webhook: record the session, answer with the brief.
  *
- * Receives session start events from the Claude Code SessionStart hook.
- * Records the session as "active" in coding_sessions so Watchtower can
- * provide real-time awareness of what's being worked on.
+ * The SessionStart hook POSTs here. One request does two jobs:
+ *   1. Upsert a minimal "active" row (never overwriting a Stop that got
+ *      there first).
+ *   2. When `recall` is true, return `brief`: what past sessions on this
+ *      project learned, budgeted for Claude Code's 10,000-character
+ *      additionalContext cap.
  *
  * POST /webhooks/session-start
  */
 
 import { z } from 'zod';
 import type { Context } from 'hono';
+import { brain } from '../brain/service.js';
 import { queryWatchtower } from '../lib/db.js';
 import { logger } from '../lib/logger.js';
-
-// =============================================================================
-// SCHEMA
-// =============================================================================
+import { CODING_SESSION_SOURCES } from '../types.js';
 
 const SessionStartSchema = z.object({
-  session_key: z.string(),
+  session_key: z.string().min(1),
+  source: z.enum(CODING_SESSION_SOURCES).default('claude_code'),
   project_slug: z.string().optional(),
   directory: z.string().optional(),
   started_at: z.string(),
+  /** startup | resume | clear | compact | fork, from the hook input. */
+  reason: z.string().max(32).optional(),
+  recall: z.boolean().optional(),
+  max_chars: z.number().int().min(200).max(9500).optional(),
 });
 
-// =============================================================================
-// HANDLER
-// =============================================================================
-
 export async function handleSessionStartWebhook(c: Context): Promise<Response> {
-  let rawBody: string;
-  try {
-    rawBody = await c.req.text();
-  } catch {
-    return c.json({ error: 'Failed to read request body' }, 400);
-  }
-
   let jsonBody: unknown;
   try {
-    jsonBody = JSON.parse(rawBody);
+    jsonBody = JSON.parse(await c.req.text());
   } catch {
     return c.json({ error: 'Invalid JSON' }, 400);
   }
 
   const parseResult = SessionStartSchema.safeParse(jsonBody);
   if (!parseResult.success) {
-    return c.json({ error: 'Validation failed' }, 400);
+    const issues = parseResult.error.issues.map((i) => ({ path: i.path.join('.'), message: i.message }));
+    return c.json({ error: 'Validation failed', issues }, 400);
   }
-
   const body = parseResult.data;
+  const project = body.project_slug !== undefined && body.project_slug !== '' ? body.project_slug : null;
 
-  logger.info(
-    { sessionKey: body.session_key, projectSlug: body.project_slug },
-    '[Watchtower/SessionStart] Session started',
-  );
+  logger.info({ sessionKey: body.session_key, projectSlug: project, reason: body.reason }, '[Watchtower/SessionStart] Session started');
 
-  // Upsert a minimal session row marking it as "active"
-  // If the Stop hook already created this session, don't overwrite
-  const { error: upsertError } = await queryWatchtower('coding_sessions')
-    .upsert(
+  const record = (async () => {
+    const { error } = await queryWatchtower('coding_sessions').upsert(
       {
         session_key: body.session_key,
-        source: 'claude_code',
+        source: body.source,
+        project_slug: project,
         session_started_at: body.started_at,
-        metadata: {
-          status: 'active',
-          directory: body.directory,
-          project_slug: body.project_slug,
-        },
+        metadata: { status: 'active', directory: body.directory, project_slug: project },
       },
       { onConflict: 'session_key', ignoreDuplicates: true },
     );
+    if (error !== null && !/duplicate|unique/i.test(error.message)) {
+      logger.warn({ error: error.message, sessionKey: body.session_key }, '[Watchtower/SessionStart] Failed to record session start');
+    }
+  })();
 
-  if (upsertError !== null) {
-    if (!upsertError.message.includes('duplicate') && !upsertError.message.includes('unique')) {
-      logger.warn(
-        { error: upsertError.message, sessionKey: body.session_key },
-        '[Watchtower/SessionStart] Failed to record session start',
-      );
+  let brief = '';
+  if (body.recall === true) {
+    try {
+      brief = await brain.brief({ project, reason: body.reason ?? 'startup', max_chars: body.max_chars });
+    } catch (err) {
+      // No brief is better than a failed session start.
+      logger.warn({ error: err instanceof Error ? err.message : String(err) }, '[Watchtower/SessionStart] Recall failed');
     }
   }
+  await record;
 
-  return c.json({ status: 'ok', session_key: body.session_key });
+  return c.json({ status: 'ok', session_key: body.session_key, brief });
 }

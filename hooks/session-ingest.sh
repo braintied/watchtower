@@ -1,8 +1,10 @@
 #!/bin/bash
-# OSS Stop hook — webhook only. Synced from @braintied/watchtower 8.2.0.
+# OSS Stop hook — webhook only. Synced from @braintied/watchtower 9.0.0.
 # The fleet hook that writes to Braintied's hosted store is not in this tree.
 #
 # Env: WATCHTOWER_SESSION_WEBHOOK_URL (default http://localhost:5003/webhooks/session)
+#      WATCHTOWER_API_TOKEN            (sent as Bearer when set)
+#      WATCHTOWER_CAPTURE_TOOL_ERRORS  (default 1; 0 keeps only conversation text)
 
 INPUT=$(cat)
 
@@ -21,10 +23,19 @@ if [ -z "$SESSION_ID" ]; then
 fi
 
 HOOK_LIB="$(cd "$(dirname "$0")" && pwd)/lib"
-# shellcheck source=lib/session-key.sh
-. "$HOOK_LIB/session-key.sh"
+# The refusal below is a guard, not an option: without its library the
+# hook does not post at all.
+if [ ! -f "$HOOK_LIB/refuse-hosted.sh" ]; then
+  echo "watchtower: $HOOK_LIB/refuse-hosted.sh is missing; reinstall with npm run install-hooks." >&2
+  echo '{"continue": true}'
+  exit 0
+fi
 # shellcheck source=lib/refuse-hosted.sh
 . "$HOOK_LIB/refuse-hosted.sh"
+# shellcheck source=lib/session-key.sh
+. "$HOOK_LIB/session-key.sh"
+# shellcheck source=lib/http.sh
+. "$HOOK_LIB/http.sh"
 watchtower_resolve_session_key || true
 
 WEBHOOK_URL="${WATCHTOWER_SESSION_WEBHOOK_URL:-http://localhost:5003/webhooks/session}"
@@ -39,6 +50,8 @@ if [ -x "$HOOK_LIB/project-slug.sh" ]; then
   RESOLVED=$("$HOOK_LIB/project-slug.sh" "$DIRECTORY" 2>/dev/null || true)
   [ -n "$RESOLVED" ] && PROJECT_SLUG="$RESOLVED"
 fi
+CWD_IS_REPO=false
+git -C "$DIRECTORY" rev-parse --is-inside-work-tree >/dev/null 2>&1 && CWD_IS_REPO=true
 
 SOURCE="${WATCHTOWER_SOURCE_COLUMN:-claude_code}"
 KEY="${SESSION_KEY:-claude:${SESSION_ID}}"
@@ -67,57 +80,53 @@ if [ -n "$TRANSCRIPT" ]; then
     [ -f "$SUB" ] && TRANSCRIPT_FILES+=("$SUB")
   done
 fi
-if [ "${#TRANSCRIPT_FILES[@]}" -eq 0 ]; then
+if [ "${#TRANSCRIPT_FILES[@]}" -eq 0 ] || ! command -v jq >/dev/null 2>&1; then
   echo '{"continue": true}'
   exit 0
 fi
 
-RAW_CONTENT=""
-MESSAGE_COUNT=0
-if command -v jq >/dev/null 2>&1; then
-  # Streamed line by line (a transcript can run to hundreds of MB), then
-  # aggregated. A newline after each file keeps a torn last line from gluing
-  # onto the next file; fromjson? skips it. tool_result echoes are not content.
-  EXTRACTED=$(for TF in "${TRANSCRIPT_FILES[@]}"; do cat "$TF" 2>/dev/null; echo; done | jq -R -c '
-    fromjson? | select(type == "object" and (.type == "user" or .type == "assistant"))
-    | (if (.message.content | type) == "array" then .message.content else [] end) as $parts
-    | if .type == "user" then
-        ((if (.message.content | type) == "string" then .message.content
-          else ([$parts[] | select(.type == "text") | .text] | join("\n")) end) // "")
-        | if length > 0 then "[user] " + .[0:4000] else "" end
-      else
-        ([$parts[] | select(.type == "text") | .text] | join("\n"))
-        | if length > 0 then "[assistant] " + .[0:4000] else "" end
-      end
-  ' 2>/dev/null | jq -s '{
-    message_count: length,
-    raw_content: ([.[] | select(length > 0)] | join("\n") | .[0:50000])
-  }' 2>/dev/null)
-  if [ -n "$EXTRACTED" ]; then
-    MESSAGE_COUNT=$(printf '%s' "$EXTRACTED" | jq -r '.message_count // 0')
-    RAW_CONTENT=$(printf '%s' "$EXTRACTED" | jq -r '.raw_content // ""')
-  fi
-fi
+ERRORS=true
+[ "${WATCHTOWER_CAPTURE_TOOL_ERRORS:-1}" = "0" ] && ERRORS=false
 
-PAYLOAD=$(jq -n \
+# Streamed line by line (a transcript can run to hundreds of MB) through a
+# reducer that keeps only text and FAILED tool calls, then aggregated. A
+# newline after each file keeps a torn last line from gluing onto the next
+# file; fromjson? skips it. Successful tool output never leaves this machine.
+EXTRACTED=$(for TF in "${TRANSCRIPT_FILES[@]}"; do cat "$TF" 2>/dev/null; echo; done \
+  | jq -R -c -f "$HOOK_LIB/transcript-line.jq" 2>/dev/null \
+  | jq -s -c --argjson errors "$ERRORS" --argjson max 50000 -f "$HOOK_LIB/transcript.jq" 2>/dev/null)
+[ -n "$EXTRACTED" ] || EXTRACTED='{}'
+
+PAYLOAD=$(printf '%s' "$EXTRACTED" | jq -c \
   --arg session_key "$KEY" \
   --arg source "$SOURCE" \
   --arg project_slug "$PROJECT_SLUG" \
-  --argjson message_count "${MESSAGE_COUNT:-0}" \
-  --arg raw_content "$RAW_CONTENT" \
+  --arg cwd "$DIRECTORY" \
+  --argjson cwd_is_repo "$CWD_IS_REPO" \
   --arg transcript_path "$TRANSCRIPT" \
   '{
     session_key: $session_key,
     source: $source,
     project_slug: $project_slug,
-    message_count: $message_count,
-    metadata: { raw_content: (if $raw_content == "" then null else $raw_content end), source_hook: "oss-session-ingest", transcript_path: $transcript_path }
-  }' 2>/dev/null)
+    cwd: $cwd,
+    cwd_is_repo: $cwd_is_repo,
+    message_count: (.message_count // 0),
+    tools_used: (.tools_used // []),
+    files_touched: (.files_touched // []),
+    metadata: {
+      raw_content: (if (.raw_content // "") == "" then null else .raw_content end),
+      source_hook: "oss-session-ingest",
+      transcript_path: $transcript_path
+    }
+  }
+  + (if .started_at then { session_started_at: .started_at } else {} end)
+  + (if .ended_at then { session_ended_at: .ended_at } else {} end)' 2>/dev/null)
 
 if [ -n "$PAYLOAD" ]; then
-  curl -s -X POST "$WEBHOOK_URL" \
+  # --data-binary @- keeps the payload out of the process list.
+  printf '%s' "$PAYLOAD" | watchtower_curl -X POST "$WEBHOOK_URL" \
     -H "Content-Type: application/json" \
-    -d "$PAYLOAD" \
+    --data-binary @- \
     --connect-timeout 5 --max-time 30 >/dev/null 2>&1 &
 fi
 

@@ -15,17 +15,6 @@
 
 import { PostgrestClient } from '@supabase/postgrest-js';
 
-const SUPABASE_URL = process.env.SUPABASE_URL;
-const SUPABASE_KEY = process.env.SUPABASE_SERVICE_KEY;
-const REST_URL = process.env.WATCHTOWER_REST_URL;
-
-if ((REST_URL === undefined || REST_URL === '') && (SUPABASE_URL === undefined || SUPABASE_URL === '')) {
-  throw new Error('SUPABASE_URL (a Supabase project) or WATCHTOWER_REST_URL (a bare PostgREST) is required');
-}
-if (SUPABASE_KEY === undefined || SUPABASE_KEY === '') {
-  throw new Error('SUPABASE_SERVICE_KEY is required');
-}
-
 export function restUrl(env: { rest?: string; supabase?: string }): string {
   if (env.rest !== undefined && env.rest !== '') return env.rest.replace(/\/+$/, '');
   if (env.supabase !== undefined && env.supabase !== '') {
@@ -34,17 +23,54 @@ export function restUrl(env: { rest?: string; supabase?: string }): string {
   throw new Error('no REST URL');
 }
 
-const client = new PostgrestClient(restUrl({ rest: REST_URL, supabase: SUPABASE_URL }), {
-  schema: 'watchtower',
-  headers: {
-    apikey: SUPABASE_KEY,
-    Authorization: `Bearer ${SUPABASE_KEY}`,
-  },
-});
+/**
+ * Throws the same errors the server always threw at start when the
+ * database is not configured. Called by src/index.ts at boot, so a
+ * misconfigured server still fails fast; modules that only import this
+ * file (tests, the MCP stdio client) no longer crash on import.
+ */
+export function assertDbConfigured(e: NodeJS.ProcessEnv = process.env): void {
+  const rest = e.WATCHTOWER_REST_URL;
+  const supabase = e.SUPABASE_URL;
+  if ((rest === undefined || rest === '') && (supabase === undefined || supabase === '')) {
+    throw new Error('SUPABASE_URL (a Supabase project) or WATCHTOWER_REST_URL (a bare PostgREST) is required');
+  }
+  const key = e.SUPABASE_SERVICE_KEY;
+  if (key === undefined || key === '') {
+    throw new Error('SUPABASE_SERVICE_KEY is required');
+  }
+}
+
+let client: PostgrestClient<any, any, 'watchtower'> | null = null;
+
+function getClient(): PostgrestClient<any, any, 'watchtower'> {
+  if (client !== null) return client;
+  assertDbConfigured();
+  const key = process.env.SUPABASE_SERVICE_KEY ?? '';
+  client = new PostgrestClient(restUrl({ rest: process.env.WATCHTOWER_REST_URL, supabase: process.env.SUPABASE_URL }), {
+    schema: 'watchtower',
+    headers: {
+      apikey: key,
+      Authorization: `Bearer ${key}`,
+    },
+  });
+  return client;
+}
 
 /**
  * Query helper that targets the watchtower schema.
  */
 export function queryWatchtower(table: string) {
-  return client.from(table);
+  return getClient().from(table);
+}
+
+/** Call a `watchtower.*` SQL function through PostgREST. */
+export function rpcWatchtower(fn: string, args: Record<string, unknown>) {
+  return getClient().rpc(fn, args);
+}
+
+/** Cheap liveness probe for /health?deep=1. */
+export async function pingDb(): Promise<boolean> {
+  const { error } = await getClient().from('coding_sessions').select('id', { head: true, count: 'planned' }).limit(1);
+  return error === null;
 }

@@ -10,18 +10,26 @@ in a different tool, retries yesterday's dead end. Watchtower catches
 each session as it stops and writes it to a Postgres database you own,
 one row per session, across every tool your team uses.
 
+Then it remembers. Each session is mined for **lessons**: an error and
+what was tried before it, an approach the agent gave up on, the fix
+that finally worked, an instruction the human gave. The next session
+on that repo, in any tool, starts with a short brief of them, and can
+ask for more through MCP. No model is needed for any of it.
+
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](./LICENSE)
-![Version](https://img.shields.io/badge/version-8.2.0-informational)
+![Version](https://img.shields.io/badge/version-9.0.0-informational)
 ![Model agnostic](https://img.shields.io/badge/models-any-brightgreen)
 
 | | |
 |---|---|
 | **Captures** | Claude Code, Cursor, Codex, Grok CLI, OpenCode, Gemini CLI, and anything that can POST JSON |
 | **Stores** | One row per session in `watchtower.coding_sessions`, in **your** Postgres |
-| **Calls a model?** | No. Capture does not call a model and does not care which model wrote the turns |
+| **Remembers** | Errors (grouped by fingerprint across sessions and tools), dead ends, fixes, and human instructions in `watchtower.lessons` |
+| **Recalls** | A brief at every Claude Code session start, optional per-prompt recall, an HTTP API, and MCP tools for any agent |
+| **Calls a model?** | No. Capture and the brain are deterministic. An optional analyzer can use Anthropic, any OpenAI-compatible endpoint, or Ollama |
 | **Runs on** | Your laptop (`docker compose up`) or any host you control |
 | **Strips** | 17 kinds of secret (API keys, tokens, JWTs, DSNs) before a row is written |
-| **License** | Apache-2.0. Version 8.2.0 |
+| **License** | Apache-2.0. Version 9.0.0 |
 
 ```mermaid
 flowchart LR
@@ -29,13 +37,18 @@ flowchart LR
   A -->|session files on disk| D["src/session-adapters.ts"]
   H -->|POST /webhooks/session| S["Watchtower server :5003<br/>(your machine)"]
   D -->|POST /webhooks/session| S
-  S -->|redact secrets, insert| P[("Your Postgres<br/>watchtower.coding_sessions")]
+  S -->|redact, insert, extract lessons| P[("Your Postgres<br/>coding_sessions · lessons")]
+  P -->|recall| S
+  S -->|brief at SessionStart| A
+  S -->|MCP tools: recall, record_lesson| A
 ```
 
 ## Contents
 
 - [Quickstart: one row in five minutes](#quickstart-one-row-in-five-minutes)
 - [Wire your agents](#wire-your-agents)
+- [The brain: lessons and recall](#the-brain-lessons-and-recall)
+- [Upgrading from 8.x](#upgrading-from-8x)
 - [Handing this to an AI agent](#handing-this-to-an-ai-agent)
 - [This is code. It is not our machines.](#this-is-code-it-is-not-our-machines)
 - [The pieces, in plain words](#the-pieces-in-plain-words)
@@ -92,8 +105,21 @@ docker compose exec db psql -U postgres -c \
 ```
 
 A row with `claude:quickstart-0001`, 2 messages and 4 minutes means
-capture works. Now [wire a real agent](#wire-your-agents) so rows
-arrive without you.
+capture works.
+
+**5. See what it learned.** The session above contains a failure, so
+it produced a lesson:
+
+```bash
+curl -sS 'http://localhost:5003/api/brief?project=my-repo'
+# ## Watchtower: what past sessions on `my-repo` learned
+# ### Errors and attempts
+# - Dead end: Retrying with a longer timeout failed: TimeoutError at auth.spec.ts:42 (1 session, last just now).
+```
+
+That text is what the next Claude Code session on `my-repo` reads
+before its first prompt. Now [wire a real agent](#wire-your-agents) so
+rows and lessons arrive without you.
 
 Stop the stack with `docker compose down`. Your data survives in the
 `watchtower-db` volume; `docker compose down -v` deletes it.
@@ -104,7 +130,7 @@ Two ways a session gets in. Use whichever the tool supports.
 
 | Tool | How Watchtower sees it | Needs a model API key? |
 |------|------------------------|------------------------|
-| Claude Code | Stop hook (`hooks/session-ingest.sh`) | No |
+| Claude Code | Stop hook (`hooks/session-ingest.sh`), brief at SessionStart (`hooks/session-track.sh`) | No |
 | Codex | `~/.codex/sessions/**/rollout-*.jsonl` | No |
 | Cursor | `~/.cursor/projects/` | No |
 | Grok CLI | `~/.grok/sessions/` | No |
@@ -128,20 +154,62 @@ source ~/.zshrc                       # or ~/.bashrc
 
 The installer:
 
-1. Copies `hooks/session-ingest.sh` and `hooks/session-track.sh` to
-   `~/.claude/hooks/` (mode 0755).
-2. Registers Stop and SessionStart in `~/.claude/settings.json`.
-3. Appends `WATCHTOWER_SESSION_WEBHOOK_URL` and
-   `WATCHTOWER_SESSION_START_URL` to `~/.zshrc`, `~/.bashrc`, or
-   `~/.profile` if they are not already set.
+1. Copies the hooks and the `lib/` they source into
+   `~/.claude/hooks/watchtower/`.
+2. Registers Stop (capture) and SessionStart (record and brief) in
+   `~/.claude/settings.json`, replacing any 8.x registrations.
+3. Appends `WATCHTOWER_SESSION_WEBHOOK_URL`,
+   `WATCHTOWER_SESSION_START_URL` and `WATCHTOWER_URL` to `~/.zshrc`,
+   `~/.bashrc`, or `~/.profile` if they are not already set.
 
-Pass `--url https://your-host/webhooks/session` to point at a server
-that is not on localhost. `npm run uninstall-hooks` reverses all three
-steps.
+| Flag | Effect |
+|------|--------|
+| `--url https://your-host/webhooks/session` | Point at a server that is not on localhost |
+| `--prompt-recall` | Also register `hooks/prompt-recall.sh` on UserPromptSubmit: each prompt of 20+ characters is checked against past lessons, and only a lesson that shares at least two distinctive terms with it is injected |
+| `--no-recall` | Capture only; SessionStart prints nothing |
+| `--dry-run` | Print what would change |
 
-The hook never blocks your agent. It POSTs in the background with a
-5-second connect timeout, prints `{"continue": true}`, and exits 0
-whether or not the server answered.
+`npm run uninstall-hooks` reverses all three steps, for 8.x installs
+too. Captured data stays in your database.
+
+The Stop hook never blocks your agent. It POSTs in the background,
+prints `{"continue": true}`, and exits 0 whether or not the server
+answered. The SessionStart hook waits at most
+`WATCHTOWER_RECALL_TIMEOUT` seconds (default 3) for the brief and
+prints nothing if the server is slow, down, or has nothing to say.
+
+### MCP: any agent, any tool
+
+The same memory is available as MCP tools, so Cursor, Codex, or a
+Claude Code session mid-task can search it:
+
+| Tool | What it does |
+|------|--------------|
+| `recall` | Lessons for a project, optionally matching an error message or task (`query`). Each carries an id |
+| `record_lesson` | Save a root cause, dead end, fix, or constraint for future sessions |
+| `update_lesson` | Mark a lesson `resolved`, `dismissed` (wrong or noise; it stops appearing), or reopen it |
+| `get_session` | One past session: summary, decisions, files, its lessons, optionally the transcript |
+| `stats` | Counts: sessions, lessons, open and solved errors, regressions |
+
+Over stdio (the MCP process needs the server URL, never database
+credentials):
+
+```bash
+npm run build
+claude mcp add watchtower -- node "$PWD/dist/mcp/stdio.mjs"
+```
+
+Or over Streamable HTTP, served by the Watchtower server itself at
+`http://localhost:5003/mcp`:
+
+```bash
+claude mcp add --transport http watchtower http://localhost:5003/mcp
+```
+
+The stdio server reads `WATCHTOWER_URL` (default
+`http://localhost:5003`), `WATCHTOWER_API_TOKEN`, and
+`WATCHTOWER_PROJECT` (default: the git origin of its working
+directory).
 
 The Grok CLI also runs every hook in `~/.claude/settings.json` unless
 `[compat.claude] hooks = false` is set in `~/.grok/config.toml`.
@@ -167,6 +235,73 @@ file, and POST the result to `/webhooks/session`.
 
 A new tool is a new adapter plus a value on `CODING_SESSION_SOURCES`
 in `src/types.ts`. Pull requests welcome.
+
+Adapters that can see failed tool calls should send them as messages
+with `role: "tool_error"` (and `tool_name`), and the failing input as
+`role: "tool"`. That is what the brain learns from.
+
+## The brain: lessons and recall
+
+On every ingest the server runs a deterministic extractor
+(`src/brain/extract.ts`) over the transcript. No model, a few
+milliseconds, inline, so lessons exist even with the job runner down.
+
+| Kind | Found from | Example |
+|------|------------|---------|
+| `error` | A failed tool call or an error the human pasted | `TimeoutError: page.waitForSelector: Timeout <n> exceeded.` with what was tried just before it |
+| `dead_end` | The agent saying an approach did not work | "Raising the timeout did not work." |
+| `fix` | The agent naming a root cause or fix | "The root cause was the login form waiting on the flag fetch." |
+| `correction` | The human telling the agent to stop or never do something | "Never edit playwright.config.ts, keep changes in the spec." |
+| `insight` | Written by an agent (`record_lesson`) or the analyzer | "CI runs Playwright with 2 workers, so the race only shows on CI." |
+
+**Errors are fingerprinted**, Sentry-style (`src/brain/fingerprint.ts`):
+paths, line numbers, uuids, hex, timestamps, ports and numbers are
+replaced by placeholders, so the same failure groups into one lesson
+across sessions, machines and tools. One lesson per project and
+fingerprint; `watchtower.lesson_sightings` keeps which sessions saw it.
+
+**Lessons have a lifecycle.**
+
+- An error the session later fixed is `resolved`, with what worked.
+- A resolved error that comes back in a later session is reopened and
+  flagged **regressed**, keeping the old fix in the brief.
+- Claude Code fires Stop every turn; re-sending a session never counts
+  it twice.
+- `dismissed` (by a human, an agent via MCP, or the analyzer) is final.
+  Re-ingesting never revives it.
+- Wording chosen by a human, an agent or the analyzer is kept when the
+  regex finds the same lesson again.
+
+**Recall** (`watchtower.recall_lessons`) ranks by confidence, how many
+sessions hit a lesson, and a 30-day half-life that never decays below
+a quarter. With a query it fuses full-text and (when an embedder is
+configured) vector search with Reciprocal Rank Fusion (k = 60). Human
+instructions and regressions rank highest.
+
+**The brief** is rendered server-side within a character budget
+(default 6,000; Claude Code caps hook context at 10,000), dropping whole
+lines rather than cutting one. After `/compact`, only the top 3 lessons
+are re-injected. It tells the agent the lessons are history to weigh
+against the code, not orders.
+
+## Upgrading from 8.x
+
+```bash
+git pull
+docker compose up --build -d     # the migrate service applies 002_brain.sql
+npm install && npm run install-hooks
+```
+
+- Your existing volume is kept. `migrate` records the already-applied
+  `001_init.sql` and applies only what is new.
+- Outside compose: `DATABASE_URL=postgresql://… npm run migrate`.
+- The installer moves hooks to `~/.claude/hooks/watchtower/` and
+  removes the 8.x copies. (8.x copied the hooks without their `lib/`,
+  so installed copies could not load the session-key resolver or the
+  guard that refuses Braintied's host.)
+- Node 22.18 or newer is required.
+- Sessions captured before 9.0 have no `tool_error` lines. Lessons
+  start accumulating from your next sessions.
 
 ## Handing this to an AI agent
 
@@ -213,9 +348,18 @@ your agent  -->  hook or adapter on your machine  -->  YOUR server :5003  -->  Y
 - Before insert, the server strips 17 kinds of secret from the
   session: Anthropic, OpenAI, AWS, GitHub, Stripe, Supabase, Voyage,
   Fly, and Sentry credentials, bearer tokens, JWTs, and long hex
-  secrets (`src/lib/redact.ts`).
-- Only `user` and `assistant` turns are forwarded. Reasoning traces
-  and tool output are dropped; tool names are kept.
+  secrets (`src/lib/redact.ts`). Lessons are redacted again on write.
+- `user` and `assistant` text is forwarded. Reasoning traces and
+  successful tool output are dropped on your machine by the hook;
+  tool names are kept.
+- **Failed tool calls are forwarded**, because the error is what the
+  next session needs: the failing input (for Bash, the command, first
+  300 characters) and the first 1,500 characters of the error. Set
+  `WATCHTOWER_CAPTURE_TOOL_ERRORS=0` to keep only conversation text,
+  as in 8.x.
+- The server refuses any request carrying a browser `Origin` other
+  than localhost (or `WATCHTOWER_ALLOWED_ORIGINS`), so a web page you
+  visit cannot plant a fake lesson in your agents' context.
 
 [braintied.com/watchtower](https://www.braintied.com/watchtower) is a
 public feed of Braintied's own sessions. It is not an inbox for yours.
@@ -232,14 +376,16 @@ all.
 | [PostgREST](https://docs.postgrest.org/en/latest/) | Turns the `watchtower` tables into an HTTP API, which is how the server writes rows. `http://127.0.0.1:54321` from your laptop, `http://rest:3000` inside compose |
 | `WATCHTOWER_REST_URL` | A bare PostgREST, such as the compose one or your own in front of Postgres 15. No supabase.com account required |
 | `SUPABASE_URL`, `SUPABASE_SERVICE_KEY` | Names that follow the `@supabase/supabase-js` convention. `SUPABASE_URL` is a [Supabase project you created](https://supabase.com/docs/guides/getting-started); the server writes to its `/rest/v1`. The key is whatever your PostgREST accepts, under either URL |
-| [Inngest](https://www.inngest.com/docs) | A background-job runner. The server hands "analyze this later" to it so the webhook returns in milliseconds. Compose runs it locally; its UI is `http://127.0.0.1:8288` |
+| [Inngest](https://www.inngest.com/docs) | A background-job runner. The server hands "analyze this later" to it so the webhook returns in milliseconds. Only the optional analyzer uses it; lessons do not. Compose runs it locally; its UI is `http://127.0.0.1:8288` |
+| [MCP](https://modelcontextprotocol.io) | Model Context Protocol, the standard way agents call tools. Watchtower serves its memory as MCP tools (`src/mcp/`) |
 | [Hono](https://hono.dev/) | The small Node HTTP framework in `src/index.ts`. You do not need to know it |
 | [Docker Compose](https://docs.docker.com/compose/) | Starts all of the above with one command |
 
 ### Without Docker
 
-Install Postgres 15, apply `migrations/001_init.sql`, run PostgREST
-against it, then:
+Install Postgres 15+ with pgvector, apply the migrations
+(`DATABASE_URL=postgresql://… npm run migrate`, needs `psql`), run
+PostgREST against it, then:
 
 ```bash
 export WATCHTOWER_REST_URL=http://127.0.0.1:3000   # your PostgREST
@@ -256,15 +402,46 @@ your key names needs write access to the `watchtower` tables;
 
 ### The optional analyzer
 
-`src/inngest/session-analyzer.ts` can summarise and embed each session.
-It currently calls Anthropic and Voyage, and stays idle while
-`ANTHROPIC_API_KEY` and `VOYAGE_API_KEY` are empty. Capture never
-depends on it. Swap the provider if you want a different model.
+`src/inngest/session-analyzer.ts` adds what a model is good at, on top
+of the deterministic brain: a title, summary, category and decisions
+per session, rewriting raw lesson candidates into reusable sentences
+(and dismissing noise), lessons the patterns missed, and embeddings so
+recall is semantic as well as full-text. It is one structured call per
+session, debounced (default 2 minutes after the last Stop), and skipped
+when the transcript has not changed.
+
+It is idle unless you configure a provider. Capture and lessons never
+depend on it.
+
+| Variable | Values | Default |
+|----------|--------|---------|
+| `WATCHTOWER_LLM_PROVIDER` | `anthropic`, `openai` (any OpenAI-compatible endpoint: OpenAI, OpenRouter, vLLM, LM Studio, LiteLLM), `ollama`, `none` | `anthropic` if `ANTHROPIC_API_KEY` is set, else `openai` if `OPENAI_API_KEY` is set, else `none` |
+| `WATCHTOWER_LLM_MODEL` | model id | a small default per provider (`DEFAULT_MODELS` in `src/providers/llm.ts`); set your own |
+| `WATCHTOWER_LLM_BASE_URL` | OpenAI-compatible base URL | `https://api.openai.com/v1`, `http://localhost:11434/v1` |
+| `WATCHTOWER_LLM_API_KEY` | key for that endpoint | `OPENAI_API_KEY` |
+| `WATCHTOWER_EMBED_PROVIDER` | `voyage`, `openai`, `ollama`, `none` | `voyage` if `VOYAGE_API_KEY` is set, else `openai` if `OPENAI_API_KEY` is set, else `none` |
+| `WATCHTOWER_EMBED_MODEL` | model id | a default per provider (`DEFAULT_MODELS` in `src/providers/embed.ts`). Changing it re-embeds lessons on the next analysis |
+| `WATCHTOWER_EMBED_BASE_URL`, `WATCHTOWER_EMBED_API_KEY` | as above | |
+
+A fully local setup: `WATCHTOWER_LLM_PROVIDER=ollama` and
+`WATCHTOWER_EMBED_PROVIDER=ollama` (from inside compose, set both base
+URLs to `http://host.docker.internal:11434/v1`).
+
+Vectors are stored at 1,024 dimensions. Voyage and OpenAI are asked
+for 1,024 natively. Narrower models are zero-padded, which leaves
+cosine similarity unchanged. Wider ones are refused unless
+`WATCHTOWER_EMBED_TRUNCATE=1` declares the model Matryoshka-trained.
+Every vector records its model, and search never compares two models.
 
 ## Running beyond localhost
 
 Localhost is enough until a second machine needs to send sessions.
 Then the webhook needs a URL that machine can reach.
+
+**Set `WATCHTOWER_API_TOKEN` first.** With the brain, the server reads
+your transcripts back out, not only writes them. The token guards
+`/webhooks/*`, `/api/*` and `/mcp`; hooks and the MCP client send the
+same variable as a bearer token. `/health` stays open.
 
 [Fly.io](https://fly.io/docs/launch/deploy/),
 [Render](https://render.com/docs/deploys), or any VM that runs Node 20
@@ -295,8 +472,13 @@ Only `session_key` is required.
 | `messages[]` | `{role, content, timestamp, tool_name?}` | When present, `message_count`, `tools_used`, and `duration_minutes` are derived from it |
 | `message_count`, `duration_minutes` | number | Override the derived values |
 | `files_touched`, `tools_used` | string[] | |
-| `session_started_at`, `session_ended_at` | ISO 8601 | |
-| `metadata` | object | Free-form. `metadata.raw_content` holds the transcript, capped at 50,000 characters |
+| `session_started_at`, `session_ended_at` | ISO 8601 | The Stop hook sends both from transcript timestamps |
+| `cwd`, `cwd_is_repo` | string, boolean | Where the session ran. Omitted `cwd_is_repo` means unknown |
+| `metadata` | object | Free-form. `metadata.raw_content` holds the transcript, capped at 50,000 characters: the first 10,000 and the last 40,000, because the end is where a fix usually is |
+
+`messages[].role` may be `user`, `assistant`, `tool` (a failing call's
+input) or `tool_error` (what came back). `raw_content` uses the same
+roles as `[role] text` or `[tool_error:Bash] text` lines.
 
 The Claude Code Stop hook sends the short form:
 
@@ -305,34 +487,58 @@ The Claude Code Stop hook sends the short form:
   "session_key": "claude:<uuid>",
   "source": "claude_code",
   "project_slug": "your-repo",
+  "cwd": "/Users/you/src/your-repo",
+  "cwd_is_repo": true,
   "message_count": 12,
+  "tools_used": ["Bash", "Edit"],
+  "files_touched": ["/Users/you/src/your-repo/src/auth.ts"],
+  "session_started_at": "2026-11-20T10:00:00Z",
+  "session_ended_at": "2026-11-20T10:42:00Z",
   "metadata": {
-    "raw_content": "[user] …\n[assistant] …",
+    "raw_content": "[user] …\n[assistant] …\n[tool:Bash] npm test\n[tool_error:Bash] …",
     "source_hook": "oss-session-ingest"
   }
 }
 ```
 
-It reads the transcript from
-`~/.claude/projects/<cwd-with-slashes-as-dashes>/<session-id>/subagents/*.jsonl`.
+It reads the transcript named by the hook input's `transcript_path`
+(falling back to a search under `~/.claude/projects/`), plus its
+`subagents/*.jsonl`, through `hooks/lib/transcript-line.jq` (a
+streaming reducer that drops successful tool output) and
+`hooks/lib/transcript.jq`.
 
 ### Server routes
 
 | Method | Path | What |
 |--------|------|------|
-| GET | `/health` | `{"status":"ok","service":"watchtower"}` |
-| POST | `/webhooks/session` | Ingest one session. Returns `{"status":"ok","session_id":"<uuid>"}` |
-| POST | `/webhooks/session-start` | Session start tracker |
+| GET | `/health` | `{"status":"ok","service":"watchtower"}`. `?deep=1` also checks the database |
+| POST | `/webhooks/session` | Ingest one session, extract lessons. Returns `{"status":"ok","session_id":"<uuid>","lessons":<n>}` |
+| POST | `/webhooks/session-start` | Record a session start. With `"recall": true`, returns `brief` |
+| GET | `/api/brief?project=&q=&reason=&max_chars=` | The brief, as markdown |
+| GET | `/api/recall?project=&q=&limit=&format=json\|markdown` | Lessons and related sessions |
+| GET | `/api/lessons?project=&q=` | Lessons only |
+| POST | `/api/lessons` | Record a lesson (`project`, `kind`, `title`, `attempted?`, `resolution?`) |
+| PATCH | `/api/lessons/:id` | `status` (`open`, `resolved`, `dismissed`, `superseded`), `resolution`, `title`, `note` |
+| GET | `/api/sessions/:session_key` | One session and its lessons |
+| GET | `/api/stats?project=` | Counts |
+| POST | `/mcp` | MCP over Streamable HTTP |
 | GET/POST/PUT | `/api/inngest` | Where the local Inngest finds the analyzer functions |
 
 ### Tables
 
-`migrations/001_init.sql` creates two tables in schema `watchtower`:
+In schema `watchtower` (`migrations/001_init.sql`, `002_brain.sql`):
 
 | Table | Holds |
 |-------|-------|
-| `coding_sessions` | One row per session: `session_key` (unique), `source`, `message_count`, `duration_minutes`, `files_touched`, `tools_used`, `metadata`, timestamps, and analyzer columns (`title`, `ai_summary`, `embedding`) |
+| `coding_sessions` | One row per session: `session_key` (unique), `source`, `project_slug`, `message_count`, `duration_minutes`, `files_touched`, `tools_used`, `metadata`, timestamps, a full-text `search` column, and analyzer columns (`title`, `ai_summary`, `embedding`, `embedding_model`) |
+| `lessons` | One row per project and fingerprint: `kind`, `title`, `attempted`, `resolution`, `status`, `regressed`, `confidence`, `session_count`, `origin`, first and last seen |
+| `lesson_sightings` | Which sessions saw which lesson: the evidence trail |
 | `session_chunks` | Embedded transcript slices, written only by the optional analyzer |
+| `schema_migrations` | Which migration files have been applied |
+
+SQL functions, callable through PostgREST: `record_lessons`,
+`recall_lessons`, `recall_sessions`, `brain_stats`, and 8.x's
+`search_sessions` and `get_session_activity`.
 
 ### Session keys
 
@@ -384,11 +590,21 @@ needs. Outside compose, put these in `.env.local`:
 | `SUPABASE_SERVICE_KEY` | none | The server. A key your PostgREST accepts |
 | `WATCHTOWER_SESSION_WEBHOOK_URL` | `http://localhost:5003/webhooks/session` | Hooks |
 | `WATCHTOWER_SESSION_START_URL` | `http://localhost:5003/webhooks/session-start` | Hooks |
+| `WATCHTOWER_URL` | derived from the webhook URL | Hooks' recall, MCP stdio client |
+| `WATCHTOWER_API_TOKEN` | empty (no auth) | Server, hooks, MCP client. Set before exposing the server |
+| `WATCHTOWER_ALLOWED_ORIGINS` | empty | Server. Browser origins allowed besides localhost |
+| `WATCHTOWER_RECALL` | `1` | SessionStart hook. `0` disables the brief |
+| `WATCHTOWER_RECALL_TIMEOUT` | `3` | SessionStart hook, seconds |
+| `WATCHTOWER_RECALL_MAX_CHARS` | `6000` | SessionStart hook. Hard cap 9,500 |
+| `WATCHTOWER_CAPTURE_TOOL_ERRORS` | `1` | Stop hook. `0` sends conversation text only |
+| `WATCHTOWER_PROJECT` | git origin of cwd | MCP stdio client's default project |
+| `WATCHTOWER_LLM_*`, `WATCHTOWER_EMBED_*` | none | Optional analyzer, [see above](#the-optional-analyzer) |
+| `WATCHTOWER_ANALYZE_DEBOUNCE` | `2m` | Optional analyzer |
 | `WATCHTOWER_SOURCE_COLUMN` | from `session-key.sh` | Hooks, to force a `source` |
 | `WATCHTOWER_SLUG_CACHE_DIR` | `~/.cache/watchtower/project-slug` | Project resolver |
 | `WATCHTOWER_SLUG_TTL_MIN` | `1440` | Project resolver |
 | `PORT` | `5003` | The server |
-| `ANTHROPIC_API_KEY` | empty | Optional analyzer only |
+| `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` | empty | Optional analyzer only |
 | `VOYAGE_API_KEY` | empty | Optional analyzer embeddings only |
 
 ### Ports under compose
@@ -405,7 +621,13 @@ needs. Outside compose, put these in `.env.local`:
 | Path | What it is |
 |------|------------|
 | `src/index.ts` | Hono server on `:5003` |
-| `src/webhook/session.ts` | Ingest: validate, derive, redact, upsert by `session_key` |
+| `src/webhook/session.ts` | Ingest: validate, derive, redact, upsert by `session_key`, extract lessons |
+| `src/webhook/session-start.ts` | Session start, returns the brief |
+| `src/brain/` | Transcript parsing, fingerprinting, lesson extraction, recall, the brief |
+| `src/api/` | The HTTP API and the bearer-token and origin guards |
+| `src/mcp/` | MCP tools, the stdio entry (`watchtower-mcp`), its HTTP client |
+| `src/providers/` | Pluggable LLM and embedding providers for the optional analyzer |
+| `src/lib.ts` | Library entry: pure functions only |
 | `src/session-adapters.ts` | `detect` / `discover` / `parse` for Codex, Cursor, OpenCode, Grok |
 | `src/project-slug.ts` | Three-rung project resolver and `GIT_*` scrub |
 | `src/types.ts` | `CODING_SESSION_SOURCES`, `SessionPayload`, default URL |
@@ -413,13 +635,19 @@ needs. Outside compose, put these in `.env.local`:
 | `src/lib/db.ts` | PostgREST client; refuses to start without a URL and key |
 | `src/inngest/` | Optional analyzer and scanner |
 | `hooks/session-ingest.sh` | Claude Code Stop hook |
-| `hooks/session-track.sh` | Claude Code SessionStart hook |
+| `hooks/session-track.sh` | Claude Code SessionStart hook: records the start, prints the brief |
+| `hooks/prompt-recall.sh` | Optional UserPromptSubmit hook |
+| `hooks/lib/transcript*.jq` | Transcript extraction for the Stop hook |
+| `hooks/lib/http.sh` | Server URL and bearer token for hooks |
 | `hooks/lib/session-key.sh` | `source:<uuid>` from the process tree |
 | `hooks/lib/project-slug.sh` | Shell half of the project resolver |
 | `hooks/lib/refuse-hosted.sh` | Refuses Braintied's hosted indexer |
 | `hooks/grok/session-event.json` | Grok CLI PostToolUse fragment |
 | `scripts/install-hooks.ts` | Installs hooks and patches `settings.json` |
 | `migrations/001_init.sql` | Schema, tables, and search function |
+| `migrations/002_brain.sql` | Lessons, recall functions, full-text search |
+| `scripts/migrate.sh` | Applies migrations once each (`npm run migrate`, compose `migrate`) |
+| `test/` | Unit tests, hook tests against a stub server, integration test against the stack |
 | `docker/initdb/000_local_roles.sql` | PostgREST roles and grants for the compose database only |
 | `docker-compose.yml` | Local Postgres, PostgREST, Inngest, server |
 
@@ -432,16 +660,20 @@ needs. Outside compose, put these in `.env.local`:
 | `watchtower: refusing to POST to Braintied production` | Your webhook URL names Braintied's indexer. Point it at your own server |
 | `{"error":"Validation failed"}` | The payload broke the schema. `issues` in the response names the field; `source` must be a value in `CODING_SESSION_SOURCES` |
 | `{"error":"Failed to store session"}` | Read `detail`. A permission error means the PostgREST role lacks grants on `watchtower` tables |
-| Tables missing after `compose up` | The volume existed before the migration ran. `docker compose down -v`, then up again (this deletes stored rows) |
+| Tables missing after `compose up` | Check `docker compose logs migrate`. Migrations run on every `up`; you should not need `down -v` |
+| No brief at session start | `curl "$WATCHTOWER_URL/api/brief?project=<repo>"`. Empty means no lessons yet for that project name. Check the hook is `~/.claude/hooks/watchtower/session-track.sh` in settings.json and `WATCHTOWER_RECALL` is not `0` |
+| A lesson is wrong | `update_lesson` with `status: "dismissed"` (MCP), or `PATCH /api/lessons/<id>` |
+| `401 unauthorized` | The server has `WATCHTOWER_API_TOKEN`; export the same value where the hook or MCP client runs |
+| `cross-origin requests are refused` | A browser sent the request. Add its origin to `WATCHTOWER_ALLOWED_ORIGINS` if that is intended |
 | Server exits at start with a credentials error | No REST URL or no `SUPABASE_SERVICE_KEY`. Compose sets both; outside compose, export them |
 
 ## What Braintied runs on top of this
 
 [Braintied](https://www.braintied.com) built Watchtower for its own
-agents. This repository is the capture half, published under
-Apache-2.0. The rest of what we run on these rows (a live floor of
-every running session, an operator board of what needs a human,
-recall across past sessions, error fingerprints, a hosted indexer)
+agents. This repository is the capture client and a self-hosted brain
+(lessons, error fingerprints, recall, MCP), published under
+Apache-2.0. The rest of what we run (a live floor of every running
+session, an operator board of what needs a human, a hosted indexer)
 stays private. You can build those on the rows this client writes.
 
 | Name | What it is |

@@ -1,289 +1,151 @@
 #!/usr/bin/env npx tsx
 
 /**
- * Watchtower Session Intelligence — Hook Installer
+ * Watchtower — Hook Installer
  *
- * Installs Claude Code hooks that automatically log coding sessions
- * to Watchtower for AI analysis, semantic search, and agent recall.
- *
- * What it does:
- *   1. Copies session-ingest.sh and session-track.sh to ~/.claude/hooks/
- *   2. Patches ~/.claude/settings.json to register both hooks
- *   3. Adds WATCHTOWER_SESSION_WEBHOOK_URL to your shell profile
+ *   1. Copies the hooks and their lib/ into ~/.claude/hooks/watchtower/
+ *   2. Registers them in ~/.claude/settings.json (Stop, SessionStart, and
+ *      with --prompt-recall, UserPromptSubmit), replacing 8.x entries
+ *   3. Adds the server URL to your shell profile
  *
  * Usage:
- *   npx tsx scripts/install-hooks.ts
- *   npx tsx scripts/install-hooks.ts --url https://your-host/webhooks/session
- *   npx tsx scripts/install-hooks.ts --dry-run
+ *   npm run install-hooks
+ *   npm run install-hooks -- --url https://your-host/webhooks/session
+ *   npm run install-hooks -- --prompt-recall     also recall on every prompt
+ *   npm run install-hooks -- --no-recall          capture only, no brief at start
+ *   npm run install-hooks -- --dry-run
  */
 
-import { readFile, writeFile, copyFile, mkdir, chmod } from 'node:fs/promises';
+import { chmod, copyFile, mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
-import { join, dirname } from 'node:path';
-import { homedir } from 'node:os';
+import { dirname, join } from 'node:path';
+import {
+  HOOK_FILES,
+  INSTALL_DIR,
+  LEGACY_COMMANDS,
+  LEGACY_FILES,
+  PROFILE_HEADER,
+  REGISTRATIONS,
+  REPO_HOOKS_DIR,
+  commandFor,
+  isWatchtowerCommand,
+  profilePath,
+  readSettings,
+  removeCommands,
+  writeSettings,
+  type HookGroup,
+} from './hooks-common.js';
 
-// =============================================================================
-// CONFIG
-// =============================================================================
+const args = process.argv.slice(2);
+const DRY_RUN = args.includes('--dry-run');
+const PROMPT_RECALL = args.includes('--prompt-recall');
+const NO_RECALL = args.includes('--no-recall');
+const urlIdx = args.indexOf('--url');
+const CUSTOM_URL = urlIdx !== -1 ? (args[urlIdx + 1] ?? null) : null;
 
-const DEFAULT_WEBHOOK_URL = 'http://localhost:5003/webhooks/session';
-const DEFAULT_START_URL = 'http://localhost:5003/webhooks/session-start';
+const webhookUrl = CUSTOM_URL ?? 'http://localhost:5003/webhooks/session';
+const baseUrl = webhookUrl.replace(/\/webhooks\/session\/?$/, '');
+const startUrl = `${baseUrl}/webhooks/session-start`;
 
-const HOOKS_SOURCE_DIR = join(dirname(new URL(import.meta.url).pathname), '..', 'hooks');
-const CLAUDE_DIR = join(homedir(), '.claude');
-const CLAUDE_HOOKS_DIR = join(CLAUDE_DIR, 'hooks');
-const SETTINGS_PATH = join(CLAUDE_DIR, 'settings.json');
-
-const HOOK_FILES = [
-  { src: 'session-ingest.sh', desc: 'Stop hook — auto-ingests session on end' },
-  { src: 'session-track.sh', desc: 'SessionStart hook — tracks active sessions' },
-];
-
-const DRY_RUN = process.argv.includes('--dry-run');
-const CUSTOM_URL = (() => {
-  const idx = process.argv.indexOf('--url');
-  if (idx !== -1 && process.argv[idx + 1] !== undefined) {
-    return process.argv[idx + 1];
-  }
-  return null;
-})();
-
-const webhookUrl = CUSTOM_URL !== null ? CUSTOM_URL : DEFAULT_WEBHOOK_URL;
-const startUrl = CUSTOM_URL !== null ? `${CUSTOM_URL.replace(/\/webhooks\/session$/, '')}/webhooks/session-start` : DEFAULT_START_URL;
-
-// =============================================================================
-// HELPERS
-// =============================================================================
-
-function log(msg: string): void {
-  console.log(`  ${msg}`);
+if (/ora-watchtower\.(fly\.dev|internal)/i.test(baseUrl)) {
+  console.error('Refusing: ora-watchtower is Braintied\'s host. Point --url at a server you run.');
+  process.exit(1);
 }
 
-function logStep(msg: string): void {
-  console.log(`\n> ${msg}`);
-}
-
-interface SettingsJson {
-  hooks?: Record<string, Array<{ hooks: Array<{ type: string; command: string }> }>>;
-  [key: string]: unknown;
-}
-
-// =============================================================================
-// STEP 1: COPY HOOKS
-// =============================================================================
+const log = (m: string) => console.log(`  ${m}`);
+const step = (m: string) => console.log(`\n> ${m}`);
 
 async function copyHooks(): Promise<void> {
-  logStep('Copying hooks to ~/.claude/hooks/');
-
-  if (!existsSync(CLAUDE_DIR)) {
-    if (DRY_RUN) {
-      log('[dry-run] Would create ~/.claude/');
-    } else {
-      await mkdir(CLAUDE_DIR, { recursive: true });
-      log('Created ~/.claude/');
-    }
+  step(`Copying hooks to ${INSTALL_DIR}`);
+  for (const rel of HOOK_FILES) {
+    const src = join(REPO_HOOKS_DIR, rel);
+    const dest = join(INSTALL_DIR, rel);
+    if (!existsSync(src)) throw new Error(`Source hook not found: ${src}`);
+    log(`${existsSync(dest) ? 'Updating' : 'Installing'} ${rel}`);
+    if (DRY_RUN) continue;
+    await mkdir(dirname(dest), { recursive: true });
+    await copyFile(src, dest);
+    await chmod(dest, rel.endsWith('.sh') ? 0o755 : 0o644);
   }
-
-  if (!existsSync(CLAUDE_HOOKS_DIR)) {
-    if (DRY_RUN) {
-      log('[dry-run] Would create ~/.claude/hooks/');
-    } else {
-      await mkdir(CLAUDE_HOOKS_DIR, { recursive: true });
-      log('Created ~/.claude/hooks/');
-    }
-  }
-
-  for (const hook of HOOK_FILES) {
-    const srcPath = join(HOOKS_SOURCE_DIR, hook.src);
-    const destPath = join(CLAUDE_HOOKS_DIR, hook.src);
-
-    if (!existsSync(srcPath)) {
-      console.error(`  ERROR: Source hook not found: ${srcPath}`);
-      process.exit(1);
-    }
-
-    if (existsSync(destPath)) {
-      log(`Overwriting ${hook.src} (${hook.desc})`);
-    } else {
-      log(`Installing ${hook.src} (${hook.desc})`);
-    }
-
-    if (!DRY_RUN) {
-      await copyFile(srcPath, destPath);
-      await chmod(destPath, 0o755);
+  for (const legacy of LEGACY_FILES) {
+    if (existsSync(legacy)) {
+      log(`Removing 8.x copy ${legacy}`);
+      if (!DRY_RUN) await unlink(legacy);
     }
   }
 }
-
-// =============================================================================
-// STEP 2: PATCH SETTINGS.JSON
-// =============================================================================
 
 async function patchSettings(): Promise<void> {
-  logStep('Patching ~/.claude/settings.json');
-
-  let settings: SettingsJson = {};
-
-  if (existsSync(SETTINGS_PATH)) {
-    const raw = await readFile(SETTINGS_PATH, 'utf-8');
-    settings = JSON.parse(raw) as SettingsJson;
-    log('Read existing settings.json');
-  } else {
-    log('No existing settings.json — creating new one');
+  step('Registering hooks in settings.json');
+  const settings = await readSettings();
+  const removed = removeCommands(settings, (c) => isWatchtowerCommand(c));
+  if (removed > 0) log(`Replaced ${removed} earlier Watchtower registration(s)${removed > 0 && LEGACY_COMMANDS.length > 0 ? ' (including any 8.x ones)' : ''}`);
+  settings.hooks ??= {};
+  for (const r of REGISTRATIONS) {
+    if (r.optIn === true && !PROMPT_RECALL) continue;
+    const groups: HookGroup[] = settings.hooks[r.event] ?? [];
+    const target = groups.find((g) => g.matcher === undefined) ?? (groups.push({ hooks: [] }), groups[groups.length - 1]!);
+    target.hooks.push({ type: 'command', command: commandFor(r.script), timeout: r.timeout });
+    settings.hooks[r.event] = groups;
+    log(`${r.event}: ${commandFor(r.script)}`);
   }
-
-  if (settings.hooks === undefined) {
-    settings.hooks = {};
-  }
-
-  // Helper: check if a hook command already exists in a hook event
-  function hasHookCommand(eventHooks: Array<{ hooks: Array<{ type: string; command: string }> }>, command: string): boolean {
-    for (const entry of eventHooks) {
-      for (const hook of entry.hooks) {
-        if (hook.command === command) {
-          return true;
-        }
-      }
-    }
-    return false;
-  }
-
-  // Helper: add a hook command to an event
-  function addHookCommand(event: string, command: string): void {
-    if (settings.hooks === undefined) {
-      settings.hooks = {};
-    }
-
-    if (settings.hooks[event] === undefined) {
-      settings.hooks[event] = [{ hooks: [] }];
-    }
-
-    const eventHooks = settings.hooks[event];
-    if (hasHookCommand(eventHooks, command)) {
-      log(`Already registered: ${command}`);
-      return;
-    }
-
-    // Add to the first entry's hooks array
-    if (eventHooks.length === 0) {
-      eventHooks.push({ hooks: [] });
-    }
-    eventHooks[0].hooks.push({ type: 'command', command });
-    log(`Registered: ${command}`);
-  }
-
-  // Register Stop hook (session-ingest.sh)
-  addHookCommand('Stop', 'bash $HOME/.claude/hooks/session-ingest.sh');
-
-  // Register SessionStart hook (session-track.sh)
-  addHookCommand('SessionStart', 'bash $HOME/.claude/hooks/session-track.sh');
-
   if (DRY_RUN) {
     log('[dry-run] Would write settings.json:');
-    console.log(JSON.stringify(settings, null, 2));
+    console.log(JSON.stringify(settings.hooks, null, 2));
   } else {
-    await writeFile(SETTINGS_PATH, JSON.stringify(settings, null, 2) + '\n');
-    log('Written settings.json');
+    await writeSettings(settings);
   }
 }
-
-// =============================================================================
-// STEP 3: SET ENV VARS
-// =============================================================================
 
 async function setEnvVars(): Promise<void> {
-  logStep('Setting environment variables');
-
-  // Detect shell profile
-  const shell = process.env.SHELL;
-  let profilePath: string;
-
-  if (shell !== undefined && shell.includes('zsh')) {
-    profilePath = join(homedir(), '.zshrc');
-  } else if (shell !== undefined && shell.includes('bash')) {
-    profilePath = join(homedir(), '.bashrc');
-  } else {
-    profilePath = join(homedir(), '.profile');
-  }
-
-  log(`Shell profile: ${profilePath}`);
-
-  let profileContent = '';
-  if (existsSync(profilePath)) {
-    profileContent = await readFile(profilePath, 'utf-8');
-  }
-
-  const envLines: string[] = [];
-
-  // Check and add WATCHTOWER_SESSION_WEBHOOK_URL
-  if (profileContent.includes('WATCHTOWER_SESSION_WEBHOOK_URL')) {
-    log('WATCHTOWER_SESSION_WEBHOOK_URL already set');
-  } else {
-    envLines.push(`export WATCHTOWER_SESSION_WEBHOOK_URL="${webhookUrl}"`);
-    log(`Adding WATCHTOWER_SESSION_WEBHOOK_URL=${webhookUrl}`);
-  }
-
-  // Check and add WATCHTOWER_SESSION_START_URL
-  if (profileContent.includes('WATCHTOWER_SESSION_START_URL')) {
-    log('WATCHTOWER_SESSION_START_URL already set');
-  } else {
-    envLines.push(`export WATCHTOWER_SESSION_START_URL="${startUrl}"`);
-    log(`Adding WATCHTOWER_SESSION_START_URL=${startUrl}`);
-  }
-
-  if (envLines.length === 0) {
-    log('All env vars already configured');
-    return;
-  }
-
-  const block = [
-    '',
-    '# Watchtower Session Intelligence — auto-ingest Claude Code sessions',
-    ...envLines,
-  ].join('\n');
-
-  if (DRY_RUN) {
-    log(`[dry-run] Would append to ${profilePath}:`);
-    console.log(block);
-  } else {
-    await writeFile(profilePath, profileContent + block + '\n');
-    log(`Appended to ${profilePath}`);
-  }
+  const path = profilePath();
+  step(`Setting environment variables in ${path}`);
+  const content = existsSync(path) ? await readFile(path, 'utf-8') : '';
+  const wanted: Array<[string, string]> = [
+    ['WATCHTOWER_SESSION_WEBHOOK_URL', webhookUrl],
+    ['WATCHTOWER_SESSION_START_URL', startUrl],
+    ['WATCHTOWER_URL', baseUrl],
+  ];
+  if (NO_RECALL) wanted.push(['WATCHTOWER_RECALL', '0']);
+  const lines = wanted
+    .filter(([k]) => {
+      const present = new RegExp(`^\\s*export\\s+${k}=`, 'm').test(content);
+      if (present) log(`${k} already set; leaving it`);
+      return !present;
+    })
+    .map(([k, v]) => `export ${k}="${v}"`);
+  if (lines.length === 0) return;
+  const block = (content.includes(PROFILE_HEADER) ? [''] : ['', PROFILE_HEADER]).concat(lines).join('\n');
+  for (const l of lines) log(`Adding ${l}`);
+  if (!DRY_RUN) await writeFile(path, content + block + '\n');
 }
 
-// =============================================================================
-// MAIN
-// =============================================================================
-
 async function main(): Promise<void> {
-  console.log('Watchtower Session Intelligence — Installer');
-  console.log('============================================');
-  if (DRY_RUN) {
-    console.log('[DRY RUN — no changes will be made]');
-  }
-
+  console.log('Watchtower — Installer');
+  if (DRY_RUN) console.log('[DRY RUN — no changes will be made]');
   await copyHooks();
   await patchSettings();
   await setEnvVars();
+  console.log(`
+Done.
 
-  console.log('\n============================================');
-  console.log('Installation complete!');
-  console.log('');
-  console.log('What happens now:');
-  console.log('  - Every Claude Code session start is tracked');
-  console.log('  - Every Claude Code session end posts to YOUR webhook');
-  console.log('  - Default: http://localhost:5003/webhooks/session');
-  console.log('  - Braintied Fly is refused. This is your host.');
-  console.log('');
-  console.log('To activate, either:');
-  console.log('  1. Open a new terminal, or');
-  console.log('  2. Run: source ~/.zshrc');
-  console.log('');
-  console.log('To uninstall:');
-  console.log('  npm run uninstall-hooks');
+  - Every Claude Code session posts to ${webhookUrl} when it stops.
+  - Every session starts with a brief of what past sessions on the repo
+    learned${NO_RECALL ? ' (off: --no-recall)' : ''}.${PROMPT_RECALL ? '\n  - Every prompt is checked against past lessons (--prompt-recall).' : ''}
+  - Braintied's host is refused. This is your server.
+
+Give agents the memory as tools (MCP):
+  claude mcp add watchtower -- node ${join(REPO_HOOKS_DIR, '..', 'dist', 'mcp', 'stdio.mjs')}
+  (run \`npm run build\` first; Cursor/Codex: same command in their MCP config)
+
+If your server has WATCHTOWER_API_TOKEN set, export the same value in
+your shell profile yourself; the installer does not write secrets.
+
+Activate: open a new terminal, or source your shell profile.
+Uninstall: npm run uninstall-hooks`);
 }
 
 main().catch((err) => {
-  console.error('Installation failed:', err);
+  console.error('Installation failed:', err instanceof Error ? err.message : err);
   process.exit(1);
 });

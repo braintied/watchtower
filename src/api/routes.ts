@@ -1,0 +1,143 @@
+/**
+ * The brain's HTTP API.
+ *
+ *   GET   /api/recall?project=&q=&limit=&format=json|markdown
+ *   GET   /api/brief?project=&reason=&max_chars=     markdown, for hooks
+ *   GET   /api/lessons?project=&q=&limit=            alias of recall, lessons only
+ *   POST  /api/lessons                               record a lesson by hand
+ *   PATCH /api/lessons/:id                           resolve, dismiss, supersede, reword
+ *   GET   /api/sessions/:key                         one session and its lessons
+ *   GET   /api/stats?project=
+ */
+
+import { Hono, type Context } from 'hono';
+import { z } from 'zod';
+import { brain, LessonPatchSchema, NewLessonSchema, NotFoundError } from '../brain/service.js';
+import { renderBrief } from '../brain/brief.js';
+import { logger } from '../lib/logger.js';
+
+function param(c: Context, name: string): string | null {
+  const v = c.req.query(name);
+  return v === undefined || v.trim() === '' ? null : v.trim();
+}
+
+function intParam(c: Context, name: string, min: number, max: number): number | undefined {
+  const v = param(c, name);
+  if (v === null) return undefined;
+  const n = Number.parseInt(v, 10);
+  return Number.isNaN(n) ? undefined : Math.min(max, Math.max(min, n));
+}
+
+function fail(c: Context, err: unknown): Response {
+  if (err instanceof NotFoundError) return c.json({ error: err.message }, 404);
+  const message = err instanceof Error ? err.message : String(err);
+  logger.error({ path: c.req.path, error: message }, '[Watchtower/API] Request failed');
+  return c.json({ error: 'Request failed', detail: message }, 500);
+}
+
+async function readJson(c: Context): Promise<unknown> {
+  try {
+    return await c.req.json();
+  } catch {
+    return undefined;
+  }
+}
+
+export function brainRoutes(): Hono {
+  const api = new Hono();
+
+  api.get('/recall', async (c) => {
+    try {
+      const project = param(c, 'project');
+      const query = param(c, 'q');
+      const res = await brain.recall({
+        project,
+        query,
+        limit: intParam(c, 'limit', 1, 50),
+        include_resolved: param(c, 'include_resolved') !== 'false',
+      });
+      if (param(c, 'format') === 'markdown') {
+        const md = renderBrief(res.lessons, res.sessions, {
+          project,
+          reason: query === null ? 'startup' : 'query',
+          maxChars: intParam(c, 'max_chars', 200, 9500),
+        });
+        return c.text(md, 200, { 'Content-Type': 'text/markdown; charset=utf-8' });
+      }
+      return c.json(res);
+    } catch (err) {
+      return fail(c, err);
+    }
+  });
+
+  api.get('/brief', async (c) => {
+    try {
+      const md = await brain.brief({
+        project: param(c, 'project'),
+        query: param(c, 'q'),
+        reason: param(c, 'reason') ?? 'startup',
+        max_chars: intParam(c, 'max_chars', 200, 9500),
+        limit: intParam(c, 'limit', 1, 50),
+      });
+      return c.text(md, 200, { 'Content-Type': 'text/markdown; charset=utf-8' });
+    } catch (err) {
+      return fail(c, err);
+    }
+  });
+
+  api.get('/lessons', async (c) => {
+    try {
+      const res = await brain.recall({
+        project: param(c, 'project'),
+        query: param(c, 'q'),
+        limit: intParam(c, 'limit', 1, 50) ?? 25,
+        include_resolved: param(c, 'include_resolved') !== 'false',
+        include_sessions: false,
+      });
+      return c.json({ project: res.project, lessons: res.lessons });
+    } catch (err) {
+      return fail(c, err);
+    }
+  });
+
+  api.post('/lessons', async (c) => {
+    const parsed = NewLessonSchema.safeParse(await readJson(c));
+    if (!parsed.success) return c.json({ error: 'Validation failed', issues: z.treeifyError(parsed.error) }, 400);
+    try {
+      return c.json(await brain.addLesson(parsed.data), 201);
+    } catch (err) {
+      return fail(c, err);
+    }
+  });
+
+  api.patch('/lessons/:id', async (c) => {
+    const id = c.req.param('id');
+    if (!z.uuid().safeParse(id).success) return c.json({ error: 'id must be a uuid' }, 400);
+    const parsed = LessonPatchSchema.safeParse(await readJson(c));
+    if (!parsed.success) return c.json({ error: 'Validation failed', issues: z.treeifyError(parsed.error) }, 400);
+    try {
+      return c.json(await brain.updateLesson(id, parsed.data));
+    } catch (err) {
+      return fail(c, err);
+    }
+  });
+
+  api.get('/sessions/:key', async (c) => {
+    try {
+      const row = await brain.getSession(decodeURIComponent(c.req.param('key')));
+      return row === null ? c.json({ error: 'not found' }, 404) : c.json(row);
+    } catch (err) {
+      return fail(c, err);
+    }
+  });
+
+  api.get('/stats', async (c) => {
+    try {
+      return c.json(await brain.stats(param(c, 'project')));
+    } catch (err) {
+      return fail(c, err);
+    }
+  });
+
+  return api;
+}

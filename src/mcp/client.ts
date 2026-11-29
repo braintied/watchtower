@@ -1,0 +1,55 @@
+/**
+ * BrainApi over HTTP, for the stdio MCP process.
+ *
+ * The agent's MCP process needs a URL (and a token, if you set one), not
+ * database credentials.
+ *
+ *   WATCHTOWER_URL        default http://localhost:5003
+ *   WATCHTOWER_API_TOKEN  sent as Bearer when set
+ */
+
+import type { RecalledLesson, RecalledSession } from '../brain/brief.js';
+import type { BrainApi, LessonPatch, NewLesson, RecallInput } from '../brain/service.js';
+import { DEFAULT_WATCHTOWER_URL } from '../types.js';
+
+export function httpBrain(baseUrl = process.env.WATCHTOWER_URL ?? DEFAULT_WATCHTOWER_URL, token = process.env.WATCHTOWER_API_TOKEN): BrainApi {
+  const base = baseUrl.replace(/\/+$/, '');
+
+  async function call<T>(method: string, path: string, body?: unknown, asText = false): Promise<T> {
+    const headers: Record<string, string> = { Accept: asText ? 'text/markdown' : 'application/json' };
+    if (body !== undefined) headers['Content-Type'] = 'application/json';
+    if (token !== undefined && token !== '') headers.Authorization = `Bearer ${token}`;
+    const res = await fetch(`${base}${path}`, {
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (res.status === 404 && method === 'GET' && path.startsWith('/api/sessions/')) return null as T;
+    if (!res.ok) {
+      const detail = await res.text().catch(() => '');
+      throw new Error(`Watchtower ${method} ${path} -> ${res.status} ${detail.slice(0, 300)}`);
+    }
+    return (asText ? await res.text() : await res.json()) as T;
+  }
+
+  const qs = (o: Record<string, string | number | boolean | null | undefined>) => {
+    const p = new URLSearchParams();
+    for (const [k, v] of Object.entries(o)) if (v !== undefined && v !== null && v !== '') p.set(k, String(v));
+    const s = p.toString();
+    return s === '' ? '' : `?${s}`;
+  };
+
+  return {
+    recall: (i: RecallInput) =>
+      call<{ project: string | null; lessons: RecalledLesson[]; sessions: RecalledSession[] }>(
+        'GET',
+        `/api/recall${qs({ project: i.project, q: i.query, limit: i.limit, include_resolved: i.include_resolved })}`,
+      ),
+    brief: (i) => call<string>('GET', `/api/brief${qs({ project: i.project, q: i.query, reason: i.reason, max_chars: i.max_chars, limit: i.limit })}`, undefined, true),
+    addLesson: (i: NewLesson) => call<{ id: string }>('POST', '/api/lessons', i),
+    updateLesson: (id: string, p: LessonPatch) => call<{ id: string; status: string }>('PATCH', `/api/lessons/${encodeURIComponent(id)}`, p),
+    getSession: (key: string) => call<Record<string, unknown> | null>('GET', `/api/sessions/${encodeURIComponent(key)}`),
+    stats: (project: string | null) => call<Record<string, unknown>>('GET', `/api/stats${qs({ project })}`),
+  };
+}

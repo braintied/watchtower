@@ -126,12 +126,17 @@ assert "no event whitelist" \
 # Mutation: user/assistant writers must not hardcode claude_code.
 assert "user-message uses source column" \
   bash -c '! grep -F "source: \"claude_code\"" "$0"' "$USER_HOOK"
-assert "assistant-messages uses source column" \
-  bash -c '! grep -F "source: \"claude_code\"" "$0"' "$ASST_HOOK"
-assert "assistant-messages knows grok transcript" \
-  grep -q 'chat_history.jsonl' "$ASST_HOOK"
-assert "assistant-messages omits empty created_at" \
-  bash -c '! grep -F "created_at: (if \$ts == \"\" then null" "$0"' "$ASST_HOOK"
+# The assistant-messages writer ships in the private fleet package, not in
+# this snapshot. Check it only where it exists (the `! grep` checks above
+# pass vacuously on a missing file; this one would fail).
+if [ -f "$ASST_HOOK" ]; then
+  assert "assistant-messages uses source column" \
+    bash -c '! grep -F "source: \"claude_code\"" "$0"' "$ASST_HOOK"
+  assert "assistant-messages knows grok transcript" \
+    grep -q 'chat_history.jsonl' "$ASST_HOOK"
+  assert "assistant-messages omits empty created_at" \
+    bash -c '! grep -F "created_at: (if \$ts == \"\" then null" "$0"' "$ASST_HOOK"
+fi
 INGEST_HOOK="$(cd "$ROOT/.." && pwd)/session-ingest.sh"
 assert "ingest uses source column" \
   bash -c '! grep -F -- "--arg source \"claude_code\"" "$0"' "$INGEST_HOOK"

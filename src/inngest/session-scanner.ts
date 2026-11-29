@@ -363,8 +363,8 @@ export function createSessionScanner(client: Inngest) {
       name: 'Watchtower: Session Scanner',
       concurrency: [{ limit: 1 }],
       retries: 1,
+      triggers: [{ cron: CRON_SCHEDULES.session_scanner }],
     },
-    { cron: CRON_SCHEDULES.session_scanner },
     async ({ step }) => {
       // Step 1: Scan for session directories
       const sessionDirs = await step.run('scan-session-dirs', async () => {
@@ -568,7 +568,9 @@ export function createSessionScanner(client: Inngest) {
             duration_minutes: durationMinutes,
             files_touched: filesTouched,
             tools_used: toolsUsed,
+            project_slug: projectSlug ?? null,
             metadata: {
+              project_slug: projectSlug ?? null,
               project_dir_name: session.projectDirName,
               resolved_path: projectDirPath,
               raw_content: rawContent,

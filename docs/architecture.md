@@ -1,32 +1,38 @@
-# Capture loop
+# Capture loop and brain
 
 **Created:** 2026-08-17 (PT)
-**Updated:** 2026-08-17 (PT)
-**Version:** 4
+**Updated:** 2026-11-29 (PT)
+**Version:** 5
 **Repo:** braintied/watchtower
 **What this is:** How the public Apache snapshot is wired
 
 ```
 agent on their machine (any model)
+        |                                   ^
+        v                                   |  brief (SessionStart additionalContext)
+Stop / SessionStart hook   or   disk adapter|  MCP tools (stdio or /mcp)
+        |                                   |
+        v                                   |
+POST http://localhost:5003/webhooks/session |
+        |                                   |
+        v                                   |
+their Hono server (src/index.ts) -----------+
+   | redact -> upsert session
+   | extract lessons (src/brain, no model, inline)
+   | queue optional analyzer (Inngest, debounced)
         |
         v
-Stop / SessionStart hook   or   disk adapter
-        |
-        v
-POST http://localhost:5003/webhooks/session
-        |
-        v
-their Hono server (src/index.ts)
-        |
-        v
-their PostgREST  -->  their Postgres (migrations/001_init.sql)
+their PostgREST  -->  their Postgres
+                      coding_sessions, lessons, lesson_sightings
+                      (migrations/001_init.sql, 002_brain.sql)
 ```
 
-Capture does not call a model. Optional leftover jobs go through
-local Inngest on port 8288.
+Capture and the brain do not call a model. The optional analyzer
+goes through local Inngest on port 8288 and whichever provider they
+configure in `src/providers/`.
 
 The full contract and a plain-language page for every named
-service (Postgres, PostgREST, the `SUPABASE_` names, Inngest,
+service (Postgres, PostgREST, the `SUPABASE_` names, Inngest, MCP,
 Fly.io) live in [README.md](../README.md). Agents:
 [AGENTS.md](../AGENTS.md).
 
@@ -36,9 +42,22 @@ Fly.io) live in [README.md](../README.md). Agents:
 | Their webhook server | their laptop or their host | No | No |
 | Their Postgres + PostgREST | compose, or a host they pick | No | No |
 | Local Inngest | compose port 8288 | No | No |
+| A model provider | only if they turn the analyzer on | No | Only for a hosted provider; Ollama needs none |
 | Fly.io / Render / a VM | only if they want a public URL | No | Only if they pick that host |
 | `ora-watchtower.fly.dev` | Braintied | No | Never. The hook refuses it |
 
-`src/index.ts` is the leftover local server. Sync does not overwrite
-it. Its webhook `source` enum matches `CODING_SESSION_SOURCES` in
+## Where each guarantee lives
+
+| Guarantee | Enforced in |
+|-----------|-------------|
+| Transcripts never reach Braintied | `hooks/lib/refuse-hosted.sh`; hooks refuse to post when it is missing |
+| Successful tool output never leaves the machine | `hooks/lib/transcript-line.jq` |
+| Secrets are stripped before storage | `src/lib/redact.ts`, on ingest and on every lesson write |
+| A web page cannot write lessons | `rejectCrossOrigin` in `src/api/auth.ts` |
+| A repeated Stop does not double count | `watchtower.record_lessons` (sightings keyed by lesson and session) |
+| The brief fits the agent's hook budget | `src/brain/brief.ts` (`MAX_BRIEF_CHARS`) |
+| No model unless configured | `resolveLlmProviderName` / `resolveEmbedProviderName` default to `none` |
+
+`src/index.ts` is the local server. Sync does not overwrite it. Its
+webhook `source` enum matches `CODING_SESSION_SOURCES` in
 `src/types.ts`.

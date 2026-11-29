@@ -1,70 +1,90 @@
 #!/bin/bash
-# Session Track Hook — Register session start with Watchtower
+# SessionStart hook: record the session, and hand the agent its brief.
 #
-# Fires on Claude Code SessionStart event. Records the session start time
-# and project so Watchtower can track active sessions in real-time.
+# The brief is what past sessions on this project learned (errors that
+# came back, attempts that failed, what worked, what the human told the
+# agent not to do). It is printed as SessionStart additionalContext, so
+# the agent reads it before the first prompt. Nothing is printed when
+# there is nothing to say or the server does not answer in time.
 #
-# Env: WATCHTOWER_SESSION_WEBHOOK_URL (defaults to local dev server)
+# Env: WATCHTOWER_SESSION_START_URL (default http://localhost:5003/webhooks/session-start)
+#      WATCHTOWER_API_TOKEN         (sent as Bearer when set)
+#      WATCHTOWER_RECALL            (default 1; 0 tracks only, prints nothing)
+#      WATCHTOWER_RECALL_TIMEOUT    (seconds, default 3)
+#      WATCHTOWER_RECALL_MAX_CHARS  (default 6000; Claude Code caps hook context at 10,000)
 
 INPUT=$(cat)
 
-# Extract session info
 SESSION_ID=""
 DIRECTORY=""
-if command -v jq &> /dev/null; then
-  SESSION_ID=$(echo "$INPUT" | jq -r '.sessionId // .session_id // ""' 2>/dev/null)
-  DIRECTORY=$(echo "$INPUT" | jq -r '.directory // ""' 2>/dev/null)
+REASON="startup"
+if command -v jq >/dev/null 2>&1; then
+  SESSION_ID=$(printf '%s' "$INPUT" | jq -r '.sessionId // .session_id // ""' 2>/dev/null)
+  DIRECTORY=$(printf '%s' "$INPUT" | jq -r '.cwd // .directory // ""' 2>/dev/null)
+  REASON=$(printf '%s' "$INPUT" | jq -r '.source // "startup"' 2>/dev/null)
 fi
+[ -n "$DIRECTORY" ] || DIRECTORY=$(pwd)
 
-if [ -z "$DIRECTORY" ]; then
-  DIRECTORY=$(pwd)
-fi
-
-# If no session ID, can't track — pass through to existing session-start.sh
-if [ -z "$SESSION_ID" ]; then
-  echo '{"continue": true}'
+if [ -z "$SESSION_ID" ] || ! command -v jq >/dev/null 2>&1; then
   exit 0
 fi
 
-WEBHOOK_URL="${WATCHTOWER_SESSION_START_URL:-http://localhost:5003/webhooks/session-start}"
 HOOK_LIB="$(cd "$(dirname "$0")" && pwd)/lib"
-if [ -f "$HOOK_LIB/refuse-hosted.sh" ]; then
-  # shellcheck source=lib/refuse-hosted.sh
-  . "$HOOK_LIB/refuse-hosted.sh"
-  if watchtower_is_braintied_production "$WEBHOOK_URL"; then
-    echo "watchtower: refusing to POST SessionStart to Braintied production." >&2
-    echo '{"continue": true}'
-    exit 0
-  fi
+if [ ! -f "$HOOK_LIB/refuse-hosted.sh" ]; then
+  echo "watchtower: $HOOK_LIB/refuse-hosted.sh is missing; reinstall with npm run install-hooks." >&2
+  exit 0
 fi
-PROJECT_DIR=$(basename "$DIRECTORY")
-ENCODED_DIR=$(echo "$DIRECTORY" | sed 's|/|-|g')
-SESSION_KEY="$ENCODED_DIR/$SESSION_ID"
-STARTED_AT=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+# shellcheck source=lib/refuse-hosted.sh
+. "$HOOK_LIB/refuse-hosted.sh"
+# shellcheck source=lib/session-key.sh
+. "$HOOK_LIB/session-key.sh"
+# shellcheck source=lib/http.sh
+. "$HOOK_LIB/http.sh"
 
-# Build and send payload (fire-and-forget)
-if command -v jq &> /dev/null; then
-  PAYLOAD=$(jq -n \
-    --arg session_key "$SESSION_KEY" \
-    --arg project_slug "$PROJECT_DIR" \
-    --arg directory "$DIRECTORY" \
-    --arg started_at "$STARTED_AT" \
-    '{
-      session_key: $session_key,
-      project_slug: $project_slug,
-      directory: $directory,
-      started_at: $started_at
-    }' 2>/dev/null)
-
-  if [ -n "$PAYLOAD" ]; then
-    curl -s -X POST "$WEBHOOK_URL" \
-      -H "Content-Type: application/json" \
-      -d "$PAYLOAD" \
-      --connect-timeout 3 \
-      --max-time 5 \
-      > /dev/null 2>&1 &
-  fi
+WEBHOOK_URL="${WATCHTOWER_SESSION_START_URL:-$(watchtower_base_url)/webhooks/session-start}"
+if watchtower_is_braintied_production "$WEBHOOK_URL"; then
+  echo "watchtower: refusing to POST SessionStart to Braintied production." >&2
+  exit 0
 fi
 
-echo '{"continue": true}'
+# Same key the Stop hook writes, so start and stop land on one row.
+watchtower_resolve_session_key || true
+KEY="${SESSION_KEY:-claude:${SESSION_ID}}"
+SOURCE="${WATCHTOWER_SOURCE_COLUMN:-claude_code}"
+
+PROJECT_SLUG=$(basename "$DIRECTORY")
+if [ -x "$HOOK_LIB/project-slug.sh" ]; then
+  RESOLVED=$("$HOOK_LIB/project-slug.sh" "$DIRECTORY" 2>/dev/null || true)
+  [ -n "$RESOLVED" ] && PROJECT_SLUG="$RESOLVED"
+fi
+
+RECALL=true
+[ "${WATCHTOWER_RECALL:-1}" = "0" ] && RECALL=false
+
+PAYLOAD=$(jq -n -c \
+  --arg session_key "$KEY" \
+  --arg source "$SOURCE" \
+  --arg project_slug "$PROJECT_SLUG" \
+  --arg directory "$DIRECTORY" \
+  --arg started_at "$(date -u +"%Y-%m-%dT%H:%M:%SZ")" \
+  --arg reason "$REASON" \
+  --argjson recall "$RECALL" \
+  --argjson max_chars "${WATCHTOWER_RECALL_MAX_CHARS:-6000}" \
+  '{session_key: $session_key, source: $source, project_slug: $project_slug, directory: $directory,
+    started_at: $started_at, reason: $reason, recall: $recall, max_chars: $max_chars}' 2>/dev/null)
+[ -n "$PAYLOAD" ] || exit 0
+
+if [ "$RECALL" = "false" ]; then
+  printf '%s' "$PAYLOAD" | watchtower_curl -X POST "$WEBHOOK_URL" -H "Content-Type: application/json" \
+    --data-binary @- --connect-timeout 3 --max-time 5 >/dev/null 2>&1 &
+  exit 0
+fi
+
+RESPONSE=$(printf '%s' "$PAYLOAD" | watchtower_curl -X POST "$WEBHOOK_URL" -H "Content-Type: application/json" \
+  --data-binary @- --connect-timeout 2 --max-time "${WATCHTOWER_RECALL_TIMEOUT:-3}" 2>/dev/null)
+BRIEF=$(printf '%s' "$RESPONSE" | jq -r '.brief // ""' 2>/dev/null)
+
+if [ -n "$BRIEF" ]; then
+  jq -n -c --arg ctx "$BRIEF" '{hookSpecificOutput: {hookEventName: "SessionStart", additionalContext: $ctx}}'
+fi
 exit 0

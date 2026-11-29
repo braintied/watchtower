@@ -1,0 +1,266 @@
+/**
+ * The brain's database operations, over PostgREST.
+ *
+ * One interface (`BrainApi`) backs the HTTP routes and the MCP tools. The
+ * MCP stdio process gets the same interface over HTTP (src/mcp/client.ts),
+ * so an agent never needs database credentials.
+ */
+
+import { z } from 'zod';
+import { queryWatchtower, rpcWatchtower } from '../lib/db.js';
+import { logger } from '../lib/logger.js';
+import { redactSecrets } from '../lib/redact.js';
+import { getEmbedder, toPgVector } from '../providers/embed.js';
+import { renderBrief, type RecalledLesson, type RecalledSession } from './brief.js';
+import type { LessonCandidate } from './extract.js';
+import { fingerprintText } from './fingerprint.js';
+import { toTsQuery } from './query.js';
+
+export const LESSON_KINDS = ['error', 'dead_end', 'fix', 'correction', 'insight'] as const;
+export const LESSON_STATUSES = ['open', 'resolved', 'dismissed', 'superseded'] as const;
+
+export const RecallInputSchema = z.object({
+  project: z.string().min(1).max(200).nullable().optional(),
+  query: z.string().max(8000).nullable().optional(),
+  limit: z.number().int().min(1).max(50).optional(),
+  include_resolved: z.boolean().optional(),
+  include_sessions: z.boolean().optional(),
+});
+export type RecallInput = z.infer<typeof RecallInputSchema>;
+
+export const NewLessonSchema = z.object({
+  project: z.string().min(1).max(200).nullable().optional(),
+  kind: z.enum(LESSON_KINDS).default('insight'),
+  title: z.string().min(4).max(400),
+  attempted: z.string().max(600).optional(),
+  resolution: z.string().max(800).optional(),
+  error_type: z.string().max(120).optional(),
+  status: z.enum(['open', 'resolved']).optional(),
+  session_key: z.string().max(300).optional(),
+});
+export type NewLesson = z.infer<typeof NewLessonSchema>;
+
+export const LessonPatchSchema = z
+  .object({
+    status: z.enum(LESSON_STATUSES).optional(),
+    resolution: z.string().max(800).optional(),
+    title: z.string().min(4).max(400).optional(),
+    superseded_by: z.string().uuid().optional(),
+    note: z.string().max(500).optional(),
+  })
+  .refine((p) => Object.keys(p).length > 0, 'nothing to change');
+export type LessonPatch = z.infer<typeof LessonPatchSchema>;
+
+export interface RecallResult {
+  project: string | null;
+  lessons: RecalledLesson[];
+  sessions: RecalledSession[];
+}
+
+export interface BrainApi {
+  recall(input: RecallInput): Promise<RecallResult>;
+  brief(input: RecallInput & { reason?: string; max_chars?: number }): Promise<string>;
+  addLesson(input: NewLesson): Promise<{ id: string }>;
+  updateLesson(id: string, patch: LessonPatch): Promise<{ id: string; status: string }>;
+  getSession(key: string): Promise<Record<string, unknown> | null>;
+  stats(project: string | null): Promise<Record<string, unknown>>;
+}
+
+async function embedQuery(text: string | null | undefined): Promise<{ vector: string; model: string } | null> {
+  if (text === null || text === undefined || text.trim().length < 3) return null;
+  const embedder = getEmbedder();
+  if (embedder === null) return null;
+  try {
+    const [v] = await embedder.embed([text.slice(0, 4000)], 'query');
+    return v === undefined ? null : { vector: toPgVector(v), model: embedder.id };
+  } catch (err) {
+    // Recall must still answer with full-text alone.
+    logger.warn({ error: err instanceof Error ? err.message : String(err) }, '[Watchtower/Brain] Query embedding failed; full-text only');
+    return null;
+  }
+}
+
+/** Persist one session's extracted lessons. Returns how many were recorded. */
+export async function recordLessons(
+  sessionId: string | null,
+  project: string | null,
+  lessons: LessonCandidate[],
+  origin: 'extractor' | 'analyzer' | 'agent' | 'human' = 'extractor',
+  kindOverride?: (typeof LESSON_KINDS)[number],
+): Promise<number> {
+  if (lessons.length === 0) return 0;
+  const payload = lessons.map((l) => ({
+    fingerprint: l.fingerprint,
+    kind: kindOverride ?? l.kind,
+    title: redactSecrets(l.title).redacted,
+    error_type: l.error_type,
+    example: redactSecrets(l.example).redacted,
+    attempted: l.attempted === null ? null : redactSecrets(l.attempted).redacted,
+    resolution: l.resolution === null ? null : redactSecrets(l.resolution).redacted,
+    status: l.status,
+    confidence: l.confidence,
+  }));
+  const { data, error } = await rpcWatchtower('record_lessons', {
+    p_session_id: sessionId,
+    p_project_slug: project,
+    p_lessons: payload,
+    p_origin: origin,
+  });
+  if (error !== null) throw new Error(`record_lessons failed: ${error.message}`);
+  return typeof data === 'number' ? data : lessons.length;
+}
+
+export const brain: BrainApi = {
+  async recall(input) {
+    const project = input.project ?? null;
+    const tsquery = toTsQuery(input.query);
+    const emb = await embedQuery(input.query);
+    const limit = input.limit ?? 12;
+
+    const lessonsReq = rpcWatchtower('recall_lessons', {
+      p_project_slug: project,
+      p_tsquery: tsquery,
+      p_query_embedding: emb?.vector ?? null,
+      p_embedding_model: emb?.model ?? null,
+      p_limit: limit,
+      p_include_global: true,
+      p_include_resolved: input.include_resolved ?? true,
+    });
+    const sessionsReq =
+      input.include_sessions === false
+        ? null
+        : rpcWatchtower('recall_sessions', {
+            p_project_slug: project,
+            p_tsquery: tsquery,
+            p_query_embedding: emb?.vector ?? null,
+            p_embedding_model: emb?.model ?? null,
+            p_limit: Math.min(5, limit),
+          });
+
+    const [lessonsRes, sessionsRes] = await Promise.all([lessonsReq, sessionsReq]);
+    if (lessonsRes.error !== null) throw new Error(`recall_lessons failed: ${lessonsRes.error.message}`);
+    if (sessionsRes !== null && sessionsRes.error !== null) throw new Error(`recall_sessions failed: ${sessionsRes.error.message}`);
+    return {
+      project,
+      lessons: (lessonsRes.data ?? []) as RecalledLesson[],
+      sessions: sessionsRes === null ? [] : ((sessionsRes.data ?? []) as RecalledSession[]),
+    };
+  },
+
+  async brief(input) {
+    const reason = input.reason ?? 'startup';
+    const searching = input.query !== undefined && input.query !== null && input.query.trim() !== '';
+    // After compaction the agent already saw the full brief: re-inject
+    // only the top few so the summary keeps what matters.
+    const limit = reason === 'compact' ? 3 : (input.limit ?? 12);
+    const res = await this.recall({
+      ...input,
+      limit,
+      // A session-start brief lists only sessions that taught something,
+      // which the lessons already carry. A per-prompt brief stays terse.
+      include_sessions: input.include_sessions ?? (searching && reason !== 'prompt'),
+    });
+    let lessons = res.lessons;
+    if (reason === 'prompt' && searching) {
+      // Per-prompt recall runs on every prompt; an OR query matches far too
+      // much. Keep a lesson only if it shares two distinctive terms with
+      // the prompt, so most prompts inject nothing.
+      lessons = lessons.filter((l) => sharedTerms(input.query ?? '', [l.title, l.error_type, l.attempted, l.resolution].join(' ')) >= 2);
+    }
+    return renderBrief(lessons, res.sessions, { project: res.project, reason, maxChars: input.max_chars });
+  },
+
+  async addLesson(input) {
+    const project = input.project ?? null;
+    let sessionId: string | null = null;
+    if (input.session_key !== undefined) {
+      const { data } = await queryWatchtower('coding_sessions').select('id').eq('session_key', input.session_key).maybeSingle();
+      sessionId = (data as { id: string } | null)?.id ?? null;
+    }
+    const fingerprint = fingerprintText(project, input.kind, input.title);
+    const status = input.status ?? (input.resolution !== undefined ? 'resolved' : 'open');
+    await recordLessons(
+      sessionId,
+      project,
+      [
+        {
+          kind: input.kind === 'insight' ? 'fix' : input.kind,
+          fingerprint,
+          title: input.title,
+          error_type: input.error_type ?? null,
+          example: input.title,
+          attempted: input.attempted ?? null,
+          resolution: input.resolution ?? null,
+          status,
+          // Written on purpose by an agent: trust it more than a regex.
+          confidence: 0.8,
+          turn_index: 0,
+          tool: null,
+        },
+      ],
+      'agent',
+      input.kind,
+    );
+    let q = queryWatchtower('lessons').select('id').eq('fingerprint', fingerprint);
+    q = project === null ? q.is('project_slug', null) : q.eq('project_slug', project);
+    const { data, error } = await q.single();
+    if (error !== null) throw new Error(`add lesson failed: ${error.message}`);
+    return { id: (data as { id: string }).id };
+  },
+
+  async updateLesson(id, patch) {
+    const update: Record<string, unknown> = {};
+    if (patch.status !== undefined) {
+      update.status = patch.status;
+      if (patch.status === 'resolved') update.resolved_at = new Date().toISOString();
+      if (patch.status === 'open') update.regressed = false;
+    }
+    if (patch.resolution !== undefined) update.resolution = redactSecrets(patch.resolution).redacted;
+    if (patch.title !== undefined) {
+      update.title = redactSecrets(patch.title).redacted;
+      // A human's wording sticks; the extractor will not overwrite it.
+      update.origin = 'human';
+    }
+    if (patch.superseded_by !== undefined) {
+      update.superseded_by = patch.superseded_by;
+      update.status = 'superseded';
+    }
+    if (patch.note !== undefined) update.metadata = { note: redactSecrets(patch.note).redacted };
+    const { data, error } = await queryWatchtower('lessons').update(update).eq('id', id).select('id, status').maybeSingle();
+    if (error !== null) throw new Error(`update lesson failed: ${error.message}`);
+    if (data === null) throw new NotFoundError(`no lesson ${id}`);
+    return data as { id: string; status: string };
+  },
+
+  async getSession(key) {
+    const { data, error } = await queryWatchtower('coding_sessions')
+      .select('id, session_key, project_slug, source, title, ai_summary, category, decisions, files_touched, tools_used, message_count, duration_minutes, session_started_at, session_ended_at, created_at, metadata->raw_content')
+      .eq('session_key', key)
+      .maybeSingle();
+    if (error !== null) throw new Error(`get session failed: ${error.message}`);
+    if (data === null) return null;
+    const row = data as Record<string, unknown>;
+    const { data: lessons } = await queryWatchtower('lesson_sightings')
+      .select('status, lessons(id, kind, title, resolution, status, session_count)')
+      .eq('session_id', row.id as string);
+    return { ...row, lessons: lessons ?? [] };
+  },
+
+  async stats(project) {
+    const { data, error } = await rpcWatchtower('brain_stats', { p_project_slug: project });
+    if (error !== null) throw new Error(`brain_stats failed: ${error.message}`);
+    const first = Array.isArray(data) ? (data[0] as Record<string, unknown> | undefined) : undefined;
+    return { project, ...(first ?? {}) };
+  },
+};
+
+export class NotFoundError extends Error {}
+
+/** Distinct informative terms two texts have in common (see toTsQuery). */
+export function sharedTerms(a: string, b: string): number {
+  const ta = new Set((toTsQuery(a, 64) ?? '').split(' | ').filter((t) => t !== ''));
+  const tb = new Set((toTsQuery(b, 256) ?? '').split(' | ').filter((t) => t !== ''));
+  let n = 0;
+  for (const t of ta) if (tb.has(t)) n++;
+  return n;
+}

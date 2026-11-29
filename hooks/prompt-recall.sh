@@ -1,0 +1,47 @@
+#!/bin/bash
+# UserPromptSubmit hook (opt-in): recall lessons related to this prompt.
+#
+# Installed only with `npm run install-hooks -- --prompt-recall`. Prints
+# nothing unless a past lesson matches the prompt, so most prompts cost
+# one local HTTP round trip and no context.
+#
+# Env: WATCHTOWER_URL / WATCHTOWER_SESSION_WEBHOOK_URL (server), WATCHTOWER_API_TOKEN,
+#      WATCHTOWER_PROMPT_RECALL_TIMEOUT (seconds, default 2),
+#      WATCHTOWER_PROMPT_RECALL_MAX_CHARS (default 2500)
+
+INPUT=$(cat)
+command -v jq >/dev/null 2>&1 || exit 0
+
+PROMPT=$(printf '%s' "$INPUT" | jq -r '.prompt // ""' 2>/dev/null)
+DIRECTORY=$(printf '%s' "$INPUT" | jq -r '.cwd // ""' 2>/dev/null)
+[ -n "$DIRECTORY" ] || DIRECTORY=$(pwd)
+# Short prompts ("yes", "go on") carry no signal worth a lookup.
+[ "${#PROMPT}" -ge 20 ] || exit 0
+
+HOOK_LIB="$(cd "$(dirname "$0")" && pwd)/lib"
+[ -f "$HOOK_LIB/refuse-hosted.sh" ] || exit 0
+# shellcheck source=lib/refuse-hosted.sh
+. "$HOOK_LIB/refuse-hosted.sh"
+# shellcheck source=lib/http.sh
+. "$HOOK_LIB/http.sh"
+BASE=$(watchtower_base_url)
+watchtower_is_braintied_production "$BASE" && exit 0
+
+PROJECT_SLUG=$(basename "$DIRECTORY")
+if [ -x "$HOOK_LIB/project-slug.sh" ]; then
+  RESOLVED=$("$HOOK_LIB/project-slug.sh" "$DIRECTORY" 2>/dev/null || true)
+  [ -n "$RESOLVED" ] && PROJECT_SLUG="$RESOLVED"
+fi
+
+BRIEF=$(watchtower_curl -G "$BASE/api/brief" \
+  --data-urlencode "project=$PROJECT_SLUG" \
+  --data-urlencode "q=${PROMPT:0:2000}" \
+  --data-urlencode "reason=prompt" \
+  --data-urlencode "limit=5" \
+  --data-urlencode "max_chars=${WATCHTOWER_PROMPT_RECALL_MAX_CHARS:-2500}" \
+  -f --connect-timeout 1 --max-time "${WATCHTOWER_PROMPT_RECALL_TIMEOUT:-2}" 2>/dev/null)
+
+if [ -n "$BRIEF" ]; then
+  jq -n -c --arg ctx "$BRIEF" '{hookSpecificOutput: {hookEventName: "UserPromptSubmit", additionalContext: $ctx}}'
+fi
+exit 0

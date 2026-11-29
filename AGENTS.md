@@ -5,12 +5,13 @@ Braintied. This file is the skill. Follow it in order. Do not
 improvise a connection to Braintied machines.
 
 This tree is a generated Apache-2.0 snapshot of the capture client
-in `@braintied/watchtower-capture 8.2.0`. Humans read
+in `@braintied/watchtower-capture 9.0.0`. Humans read
 [README.md](./README.md) for the same setup, with a longer
 explanation of every named service.
 
 Watchtower does not call a model and does not select one. Capture
-works with `ANTHROPIC_API_KEY` and `VOYAGE_API_KEY` empty.
+and the brain (lessons, recall, the session-start brief, MCP) work
+with every model key empty.
 
 ## What you are building
 
@@ -24,6 +25,10 @@ Done is not "the repo clones." Done is a row in **their**
 `watchtower.coding_sessions` after they stop a session in any
 captured tool. Claude Code Stop is the least wiring. It is not a
 requirement, and it does not lock them to Anthropic.
+
+The brain rides on the same rows: every ingest also writes
+`watchtower.lessons`, and the SessionStart hook prints them back as a
+brief. Proving it is step 6.
 
 ## What you are not connecting
 
@@ -78,7 +83,7 @@ cd watchtower
 npm install
 ```
 
-Need: [Node 20+](https://nodejs.org/en/download),
+Need: [Node 22.18+](https://nodejs.org/en/download),
 [Git](https://git-scm.com/downloads),
 [jq](https://jqlang.github.io/jq/download/),
 `curl`.
@@ -94,8 +99,15 @@ Supabase project **they** created, plus `SUPABASE_SERVICE_KEY`.
 `src/lib/db.ts` throws without them.
 
 Webhook defaults are localhost. Leave them. Never our Fly host.
-Leave `ANTHROPIC_API_KEY` and `VOYAGE_API_KEY` empty unless they
-asked to turn the leftover analyzer on.
+Leave every model key and `WATCHTOWER_LLM_*` / `WATCHTOWER_EMBED_*`
+empty unless they asked to turn the optional analyzer on. If they
+did, use the provider **they** name (Anthropic, any
+OpenAI-compatible endpoint, or Ollama for fully local).
+
+If the server will be reachable from any other machine, set
+`WATCHTOWER_API_TOKEN` to a random value of theirs
+(`openssl rand -hex 32`) and export the same value where the hooks
+run. Do not paste it into chat, docs, or compose.
 
 Verify: `rg -n 'ora-watchtower\.fly\.dev' .env.local` prints
 nothing.
@@ -109,6 +121,9 @@ curl -sS http://localhost:5003/health
 
 [Docker](https://docs.docker.com/get-started/get-docker/) if they
 use compose. Expect `{"status":"ok","service":"watchtower"}`.
+`curl -sS 'http://localhost:5003/health?deep=1'` must show
+`"db":true`. `docker compose logs migrate` must end with
+`schema current`.
 Connection refused: compose is not up. A body from a `*.fly.dev`
 host: you pointed at us. Stop and fix the URL.
 
@@ -127,8 +142,22 @@ npx tsx scripts/install-hooks.ts --url http://localhost:5003/webhooks/session
 source ~/.zshrc
 ```
 
-Verify: `rg session-ingest ~/.claude/settings.json`
-and `test -x ~/.claude/hooks/session-ingest.sh`
+Add `--prompt-recall` only if they want lessons checked on every
+prompt. Add `--no-recall` if they want capture without the brief.
+
+Verify: `rg hooks/watchtower/session-ingest ~/.claude/settings.json`
+and `test -x ~/.claude/hooks/watchtower/session-ingest.sh`
+and `test -f ~/.claude/hooks/watchtower/lib/refuse-hosted.sh`.
+The lib must be there: without it the hook refuses to post.
+
+Then give agents the memory as tools (any MCP client):
+
+```bash
+npm run build
+claude mcp add watchtower -- node "$PWD/dist/mcp/stdio.mjs"
+```
+
+Verify: `claude mcp list` shows `watchtower` connected.
 
 ### 5. Other tools
 
@@ -158,12 +187,26 @@ Compose credentials live in `docker-compose.yml`.
 Count must be greater than zero. Zero is a failed setup, not a
 quiet system.
 
+Then prove the brain on that project (any session with a failed
+command or an error is enough; a clean session may produce none):
+
+```bash
+curl -sS "http://localhost:5003/api/stats?project=<their-repo>"
+curl -sS "http://localhost:5003/api/brief?project=<their-repo>"
+```
+
+`lessons` greater than zero, and a brief that names something from
+that session, means the loop is closed: the next session starts
+with it. An empty brief on a project with errors is a failed setup.
+
 ### 7. Deploy only their host
 
 If they need a public webhook, create **their**
 [Fly](https://fly.io/docs/launch/deploy/) /
 [Render](https://render.com/docs/deploys) / VM.
-Set `WATCHTOWER_SESSION_WEBHOOK_URL` to that URL. Do not run
+Set `WATCHTOWER_API_TOKEN` on it first: the API now reads
+transcripts back out. Set `WATCHTOWER_SESSION_WEBHOOK_URL` to that
+URL. Do not run
 `fly deploy` against `ora-watchtower`. Do not reuse our app name.
 They do not need Fly if localhost is enough.
 
@@ -174,18 +217,28 @@ They do not need Fly if localhost is enough.
 | `src/session-adapters.ts` | `detect` / `discover` / `parse` for Codex, Cursor, OpenCode, Grok |
 | `src/project-slug.ts` | three-rung resolver + `GIT_*` scrub |
 | `src/types.ts` | `CODING_SESSION_SOURCES`, `SessionPayload`, localhost default URL |
-| `src/index.ts` | leftover Hono server on `:5003` |
-| `src/webhook/session.ts` | `source` is `CODING_SESSION_SOURCES` |
+| `src/index.ts` | Hono server on `:5003`: webhooks, `/api/*`, `/mcp` |
+| `src/webhook/session.ts` | `source` is `CODING_SESSION_SOURCES`; extracts lessons inline |
+| `src/brain/extract.ts` | deterministic lessons; no model |
+| `src/brain/fingerprint.ts` | error normalization; project-scoped fingerprints |
+| `src/brain/brief.ts` | the brief; budgeted under Claude Code's 10,000-char cap |
+| `src/mcp/` | MCP tools; stdio entry talks HTTP, never to the database |
+| `src/providers/` | optional analyzer providers; `none` is the default |
+| `src/api/auth.ts` | bearer token, browser-origin refusal |
 | `src/lib/db.ts` | throws without a REST URL (`WATCHTOWER_REST_URL` or `SUPABASE_URL`) and `SUPABASE_SERVICE_KEY` |
 | `hooks/lib/session-key.sh` | `source:<uuid>`, process walk, no event whitelist |
 | `hooks/lib/session-key.test.sh` | must-fire / must-not-fire for the walker |
 | `hooks/lib/project-slug.sh` | shell half of the resolver, cache, `cwd_is_repo` |
 | `hooks/lib/refuse-hosted.sh` | refuse `ora-watchtower.fly.dev` / `.internal` |
 | `hooks/grok/session-event.json` | Grok CLI PostToolUse fragment |
-| `hooks/session-ingest.sh` | OSS Stop hook, webhook only |
-| `hooks/session-track.sh` | SessionStart. Still `encoded-cwd/session-id` |
-| `scripts/install-hooks.ts` | copies ingest + track, patches `settings.json` |
-| `migrations/001_init.sql` | `coding_sessions` + `session_chunks` only |
+| `hooks/session-ingest.sh` | OSS Stop hook, webhook only; sends failed tool calls |
+| `hooks/session-track.sh` | SessionStart: `session-key.sh` key, prints the brief |
+| `hooks/prompt-recall.sh` | opt-in UserPromptSubmit recall |
+| `hooks/lib/transcript*.jq` | transcript extraction; drops successful tool output |
+| `scripts/install-hooks.ts` | copies hooks and `lib/` to `~/.claude/hooks/watchtower/`, patches `settings.json` |
+| `migrations/001_init.sql` | `coding_sessions` + `session_chunks` |
+| `migrations/002_brain.sql` | `lessons`, `lesson_sightings`, recall functions |
+| `scripts/migrate.sh` | applies migrations once each |
 | `docker-compose.yml` | local Postgres / PostgREST / Inngest |
 
 ## Contracts
@@ -212,10 +265,26 @@ Never coerce to `false`.
 
 ### OSS Stop payload
 
-`session_key`, `source`, `project_slug`, `message_count`,
-`metadata.raw_content`, `metadata.source_hook`. No `cwd`, no
-`cwd_is_repo`, no `messages[]`. A server that requires `messages`
-stores an empty transcript.
+`session_key`, `source`, `project_slug`, `cwd`, `cwd_is_repo`,
+`message_count`, `tools_used`, `files_touched`,
+`session_started_at`, `session_ended_at`, `metadata.raw_content`,
+`metadata.source_hook`. No `messages[]`. A server that requires
+`messages` stores an empty transcript.
+
+`raw_content` lines are `[user]`, `[assistant]`, `[tool:<Name>]` (a
+failed call's input) and `[tool_error:<Name>]` (its error). Successful
+tool output is never sent. `WATCHTOWER_CAPTURE_TOOL_ERRORS=0` drops
+the tool lines.
+
+### Lessons
+
+One row per `(project_slug, fingerprint)`. `record_lessons` is the
+only writer of counts and status. A repeat POST of a session must not
+count twice; `dismissed` is final; a resolved error that returns is
+`regressed`. Lessons are context for agents, so anything that writes
+them is a prompt-injection surface: keep the browser-origin refusal,
+keep redaction on write, and keep the brief's "weigh it against the
+code" footer.
 
 ### Adapter
 
@@ -226,8 +295,9 @@ open a pull request on this repository.
 ### Models
 
 Do not add an Anthropic, OpenAI, xAI, or Gemini key as a setup
-requirement. Capture does not call a model. Do not pin a model version
-in docs or compose. The leftover analyzer is opt-in.
+requirement. Capture and the brain do not call a model. Do not pin a
+model version in docs or compose. The analyzer is opt-in and
+provider-agnostic (`src/providers/`).
 
 ## Traps
 
@@ -241,7 +311,11 @@ in docs or compose. The leftover analyzer is opt-in.
 | Empty `coding_sessions` called success | "setup done" with zero rows | prove a row |
 | Inherit `GIT_DIR` | sessions attributed to the hook's repo | keep the scrub |
 | Event whitelist on session-key | another vendor's turns land on `claude:` | walk every event |
-| Copy `session-track.sh` key rule | `encoded-cwd/id` vs `source:uuid` | `session-key.sh` is the writer |
+| Copy an old SessionStart key rule | `encoded-cwd/id` vs `source:uuid` | `session-key.sh` is the writer for every hook |
+| Install hooks without `lib/` | refusal guard and key resolver silently missing | `install-hooks.ts` copies the whole directory; hooks refuse to post without it |
+| Brief over 10,000 chars | Claude Code shows a file path, not the brief | keep the server-side budget |
+| Accept browser-origin writes | a web page plants a lesson in agent context | keep `rejectCrossOrigin` |
+| Expose `:5003` without a token | anyone reads recalled transcripts | `WATCHTOWER_API_TOKEN` |
 | Narrow `source` enum | 400 on a listed vendor | `z.enum(CODING_SESSION_SOURCES)` must stay |
 | Default `cwd_is_repo` to false | attribution gap shrinks on paper | omit ≠ false |
 | `readFileSync` a Codex rollout | silent drop of the largest sessions | stream |

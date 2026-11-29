@@ -7,8 +7,12 @@
  * POST /webhooks/session
  */
 
+import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import type { Context } from 'hono';
+import { extractLessons } from '../brain/extract.js';
+import { recordLessons } from '../brain/service.js';
+import { parseRawContent, turnsFromMessages, type Turn } from '../brain/transcript.js';
 import { queryWatchtower } from '../lib/db.js';
 import { inngest } from '../inngest/client.js';
 import { logger } from '../lib/logger.js';
@@ -38,6 +42,8 @@ const SessionWebhookSchema = z.object({
   metadata: z.record(z.string(), z.unknown()).optional(),
   session_started_at: z.string().optional(),
   session_ended_at: z.string().optional(),
+  cwd: z.string().optional(),
+  cwd_is_repo: z.boolean().optional(),
 });
 
 // =============================================================================
@@ -46,6 +52,28 @@ const SessionWebhookSchema = z.object({
 
 interface InsertedSessionRow {
   id: string;
+}
+
+// =============================================================================
+// TRANSCRIPT CAP
+// =============================================================================
+
+export const MAX_RAW_CONTENT = 50_000;
+const HEAD_CHARS = 10_000;
+
+/**
+ * Keep the start (the task) and the end (where it was fixed or given up)
+ * of a long transcript. Keeping only the first 50,000 characters, as
+ * before, threw away the resolution of every long session.
+ */
+export function capTranscript(raw: string, max = MAX_RAW_CONTENT): string {
+  if (raw.length <= max) return raw;
+  const marker = '\n[…] (middle of transcript omitted)\n';
+  const head = raw.slice(0, HEAD_CHARS);
+  const tail = raw.slice(raw.length - (max - HEAD_CHARS - marker.length));
+  // Start the tail on a turn boundary so the brain parses whole turns.
+  const boundary = tail.search(/\n\[[a-z_:\w.-]+\] /);
+  return head + marker + (boundary > 0 && boundary < 2000 ? tail.slice(boundary + 1) : tail);
 }
 
 // =============================================================================
@@ -155,18 +183,24 @@ export async function handleSessionWebhook(c: Context): Promise<Response> {
     }
   }
 
-  // Build raw_content from messages so the analyzer has content to work with
+  // Build raw_content from messages so the analyzer and the brain have
+  // content to work with.
   if (messages !== undefined && messages.length > 0) {
-    const rawParts: string[] = [];
-    let rawLen = 0;
-    const maxRawLen = 50000;
-    for (const msg of messages) {
-      if (rawLen >= maxRawLen) break;
-      const line = `[${msg.role}] ${msg.content}`;
-      rawParts.push(line);
-      rawLen += line.length;
-    }
-    sessionMetadata.raw_content = rawParts.join('\n').slice(0, maxRawLen);
+    const lines = messages.map((msg) => {
+      const tag = msg.tool_name !== undefined && (msg.role === 'tool' || msg.role === 'tool_error') ? `${msg.role}:${msg.tool_name}` : msg.role;
+      return `[${tag}] ${msg.content}`;
+    });
+    sessionMetadata.raw_content = capTranscript(lines.join('\n'));
+  } else if (typeof sessionMetadata.raw_content === 'string') {
+    sessionMetadata.raw_content = capTranscript(sessionMetadata.raw_content);
+  }
+
+  if (body.cwd !== undefined) sessionMetadata.cwd = body.cwd;
+  // Omitted means unknown. Never default it to false.
+  if (body.cwd_is_repo !== undefined) sessionMetadata.cwd_is_repo = body.cwd_is_repo;
+  if (projectSlug !== null) {
+    insertPayload.project_slug = projectSlug;
+    sessionMetadata.project_slug = projectSlug;
   }
 
   if (Object.keys(sessionMetadata).length > 0) {
@@ -188,6 +222,14 @@ export async function handleSessionWebhook(c: Context): Promise<Response> {
       logger.info({ sessionKey: body.session_key, redactionCount }, '[Watchtower/SessionWebhook] Redacted secrets from metadata');
     }
   }
+
+  // A Stop that carries the same transcript as the last one changes
+  // nothing; the hash lets the analyzer skip it.
+  const rawForHash = (insertPayload.metadata as Record<string, unknown> | undefined)?.raw_content;
+  const contentHash = typeof rawForHash === 'string' && rawForHash.length > 0
+    ? createHash('sha256').update(rawForHash).digest('hex')
+    : null;
+  if (contentHash !== null) insertPayload.content_hash = contentHash;
 
   // Upsert by session_key. Claude Code fires Stop at the end of every
   // turn, and SessionStart may have written the row first, so a plain
@@ -211,6 +253,28 @@ export async function handleSessionWebhook(c: Context): Promise<Response> {
     return c.json({ error: 'Insert returned no data' }, 500);
   }
 
+  // The brain, deterministic part: no model, a few milliseconds. Runs
+  // inline so lessons exist even with no job runner. Failure here must
+  // never turn a stored session into an error the hook reads as lost.
+  let lessonsRecorded = 0;
+  try {
+    const raw = (insertPayload.metadata as Record<string, unknown> | undefined)?.raw_content;
+    let turns: Turn[] = [];
+    if (messages !== undefined && messages.length > 0) {
+      turns = turnsFromMessages(messages.map((m) => ({ ...m, content: redactSecrets(m.content).redacted })));
+    } else if (typeof raw === 'string' && raw.length > 0) {
+      turns = parseRawContent(raw);
+    }
+    if (turns.length > 0) {
+      lessonsRecorded = await recordLessons(insertedData.id, projectSlug, extractLessons(turns, projectSlug));
+    }
+  } catch (err) {
+    logger.warn(
+      { sessionId: insertedData.id, error: err instanceof Error ? err.message : String(err) },
+      '[Watchtower/SessionWebhook] Stored, but lesson extraction failed',
+    );
+  }
+
   // Queue the optional analyzer. The row is already stored, so a job
   // runner that is down must not turn a captured session into a 500
   // the hook would read as lost.
@@ -220,6 +284,7 @@ export async function handleSessionWebhook(c: Context): Promise<Response> {
       data: {
         session_id: insertedData.id,
         project_slug: projectSlug,
+        content_hash: contentHash,
       },
     });
   } catch (err) {
@@ -237,5 +302,6 @@ export async function handleSessionWebhook(c: Context): Promise<Response> {
   return c.json({
     status: 'ok',
     session_id: insertedData.id,
+    lessons: lessonsRecorded,
   });
 }

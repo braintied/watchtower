@@ -13,13 +13,17 @@ Agents: [AGENTS.md](./AGENTS.md). Wiring:
   is Watchtower. The public package is
   `@braintied/watchtower-capture`.
 - Do not deploy using the Fly app name `ora-watchtower`.
-- Do not require a model API key for capture. Leave
-  `ANTHROPIC_API_KEY` and `VOYAGE_API_KEY` empty unless they asked
-  for the leftover analyzer.
+- Do not require a model API key for capture or the brain. Leave
+  every model key and `WATCHTOWER_LLM_*` / `WATCHTOWER_EMBED_*`
+  empty unless they asked for the optional analyzer.
+- Do not let anything write lessons from a browser origin, and do
+  not remove redaction on lesson writes: lessons are injected into
+  agents' context.
 
 ## Verify
 
 ```bash
-npm run typecheck
-curl -sS http://localhost:5003/health
+npm run verify                 # typecheck, unit tests, hook tests, build
+docker compose up --build -d && npm run test:db
+curl -sS 'http://localhost:5003/health?deep=1'
 ```

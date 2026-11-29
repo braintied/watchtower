@@ -2,24 +2,25 @@
 #
 # One command: docker compose up --build
 #
-# Starts four processes on YOUR laptop:
-#   db        Postgres 15 + pgvector     host port 54322
-#   rest      PostgREST (HTTP in front
-#             of the watchtower schema)  host port 54321
-#   inngest   local background-job UI    host port 8288
-#   watchtower leftover HTTP server      host port 5003
+# Starts these on YOUR laptop:
+#   db         Postgres 15 + pgvector     host port 54322
+#   migrate    applies migrations/ once, then exits
+#   rest       PostgREST (HTTP in front
+#              of the watchtower schema)  host port 54321
+#   inngest    local background-job UI    host port 8288
+#   watchtower capture + brain server     host port 5003
 #
 # The SUPABASE_ env names on the watchtower service are the
 # leftover @supabase/supabase-js client's. They point at the
 # `rest` container, not at supabase.com.
 #
-# Capture does not need ANTHROPIC_API_KEY or VOYAGE_API_KEY.
-# Leave them empty.
+# Capture and the brain do not need any model key. Leave them empty.
+# The optional analyzer uses whichever provider you configure
+# (WATCHTOWER_LLM_PROVIDER / WATCHTOWER_EMBED_PROVIDER, see README).
 #
-# First boot applies migrations/ via docker-entrypoint-initdb.d.
+# The `migrate` service applies migrations/ on every `up`, tracked in
+# watchtower.schema_migrations, so an existing volume upgrades in place.
 # Human setup: README.md. Agent skill: AGENTS.md.
-
-version: '3.8'
 
 services:
   # PostgreSQL 15 with pgvector. A plain image on purpose: the
@@ -36,12 +37,26 @@ services:
     volumes:
       - watchtower-db:/var/lib/postgresql/data
       - ./docker/initdb/000_local_roles.sql:/docker-entrypoint-initdb.d/000_local_roles.sql:ro
-      - ./migrations/001_init.sql:/docker-entrypoint-initdb.d/001_init.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres"]
       interval: 5s
       timeout: 5s
       retries: 5
+
+  # Applies migrations/*.sql once each, then exits.
+  migrate:
+    image: pgvector/pgvector:0.8.0-pg15
+    volumes:
+      - ./migrations:/migrations:ro
+      - ./scripts/migrate.sh:/migrate.sh:ro
+    entrypoint: ["bash", "/migrate.sh"]
+    environment:
+      DATABASE_URL: postgresql://postgres:postgres@db:5432/postgres
+      MIGRATIONS_DIR: /migrations
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
 
   # Supabase REST API (PostgREST)
   rest:
@@ -54,12 +69,12 @@ services:
       PGRST_DB_ANON_ROLE: anon
       PGRST_JWT_SECRET: super-secret-jwt-token-with-at-least-32-characters-long
     depends_on:
-      db:
-        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
 
   # Inngest dev server
   inngest:
-    image: inngest/inngest:latest
+    image: inngest/inngest:v1.53.0
     ports:
       - "8288:8288"
     command: inngest dev -u http://watchtower:5003/api/inngest
@@ -78,15 +93,32 @@ services:
       # signed with that secret, so it never verified here and was removed as an
       # unknown credential (2026-09-21). Set SUPABASE_SERVICE_KEY for anything real.
       SUPABASE_SERVICE_KEY: ${SUPABASE_SERVICE_KEY:-eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJyb2xlIjoic2VydmljZV9yb2xlIn0.M2d2z4SFn5C7HlJlaSLfrzuYim9nbY_XI40uWFN3hEE}  # git-secret-allow: signed with the published local default above; grants nothing outside this stack
-      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY}
-      VOYAGE_API_KEY: ${VOYAGE_API_KEY}
+      # Optional bearer token for /webhooks, /api and /mcp. Set it before
+      # the server is reachable from anything but this machine.
+      WATCHTOWER_API_TOKEN: ${WATCHTOWER_API_TOKEN:-}
+      # Optional analyzer. Empty means: capture and the deterministic
+      # brain only, no model is called.
+      WATCHTOWER_LLM_PROVIDER: ${WATCHTOWER_LLM_PROVIDER:-}
+      WATCHTOWER_LLM_MODEL: ${WATCHTOWER_LLM_MODEL:-}
+      WATCHTOWER_LLM_BASE_URL: ${WATCHTOWER_LLM_BASE_URL:-}
+      WATCHTOWER_LLM_API_KEY: ${WATCHTOWER_LLM_API_KEY:-}
+      WATCHTOWER_EMBED_PROVIDER: ${WATCHTOWER_EMBED_PROVIDER:-}
+      WATCHTOWER_EMBED_MODEL: ${WATCHTOWER_EMBED_MODEL:-}
+      WATCHTOWER_EMBED_BASE_URL: ${WATCHTOWER_EMBED_BASE_URL:-}
+      WATCHTOWER_EMBED_API_KEY: ${WATCHTOWER_EMBED_API_KEY:-}
+      WATCHTOWER_ANALYZE_DEBOUNCE: ${WATCHTOWER_ANALYZE_DEBOUNCE:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      VOYAGE_API_KEY: ${VOYAGE_API_KEY:-}
       # The local job runner is the `inngest` container, not 127.0.0.1.
       INNGEST_DEV: 1
       INNGEST_BASE_URL: http://inngest:8288
       PORT: 5003
     depends_on:
-      db:
-        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+      rest:
+        condition: service_started
       inngest:
         condition: service_started
 

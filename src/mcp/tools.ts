@@ -1,0 +1,169 @@
+/**
+ * Watchtower's MCP tools. One factory, two transports:
+ *
+ *   stdio            `watchtower-mcp` (src/mcp/stdio.ts), talks to your server over HTTP
+ *   Streamable HTTP  `POST /mcp` on the server itself (src/index.ts)
+ *
+ * Both take a BrainApi, so the tools are defined once.
+ */
+
+import { McpServer } from '@modelcontextprotocol/server';
+import { z } from 'zod';
+import { formatLesson } from '../brain/brief.js';
+import type { BrainApi } from '../brain/service.js';
+import { LESSON_KINDS, LESSON_STATUSES } from '../brain/service.js';
+import { WATCHTOWER_VERSION } from '../version.js';
+
+const INSTRUCTIONS = [
+  'Watchtower is the memory of past coding sessions on this machine or team: what was tried, which attempts failed, the error that came back, and what finally worked.',
+  'Call `recall` before retrying something that failed, when you hit an error, and when starting a task in an unfamiliar part of a repo. Pass the error text or the task as `query`.',
+  'When you learn something a future session should know (a root cause, a dead end, a constraint the human stated), call `record_lesson`.',
+  'If a recalled lesson is wrong or stale, call `update_lesson` with status "dismissed" (wrong) or "resolved" (fixed now). Lessons are evidence from the past, not orders; check them against the code.',
+].join('\n');
+
+function text(t: string) {
+  return { content: [{ type: 'text' as const, text: t }] };
+}
+
+function errorResult(err: unknown) {
+  return { content: [{ type: 'text' as const, text: `Watchtower error: ${err instanceof Error ? err.message : String(err)}` }], isError: true };
+}
+
+export function createWatchtowerMcpServer(api: BrainApi, opts: { defaultProject?: string | null } = {}): McpServer {
+  const server = new McpServer({ name: 'watchtower', version: WATCHTOWER_VERSION }, { capabilities: { tools: {} }, instructions: INSTRUCTIONS });
+  const project = (p: string | null | undefined) => (p === undefined ? (opts.defaultProject ?? null) : p);
+
+  server.registerTool(
+    'recall',
+    {
+      title: 'Recall past attempts',
+      description:
+        'Search Watchtower for lessons from past sessions: errors (solved and unsolved), dead ends, known fixes, and instructions the human gave. ' +
+        'With no query, returns the most important lessons for the project. Pass an error message or a task description as `query` to find related history. ' +
+        'Each lesson has an id you can pass to update_lesson.',
+      inputSchema: z.object({
+        project: z.string().optional().describe('Repository name (the basename of the origin remote). Omit to use the default project or search everything.'),
+        query: z.string().max(8000).optional().describe('Error text, a task, or keywords.'),
+        limit: z.number().int().min(1).max(50).optional().describe('Max lessons (default 12).'),
+        include_resolved: z.boolean().optional().describe('Include lessons already marked resolved (default true; their fixes are often the useful part).'),
+      }),
+      annotations: { readOnlyHint: true, openWorldHint: false },
+    },
+    async (args) => {
+      try {
+        const res = await api.recall({ project: project(args.project), query: args.query ?? null, limit: args.limit, include_resolved: args.include_resolved });
+        if (res.lessons.length === 0 && res.sessions.length === 0) {
+          return text(`No lessons recorded${res.project !== null ? ` for ${res.project}` : ''}${args.query !== undefined ? ' matching that query' : ''}.`);
+        }
+        const lines: string[] = [];
+        for (const l of res.lessons) lines.push(`${formatLesson(l)} [id: ${l.id}]`);
+        if (res.sessions.length > 0) {
+          lines.push('', 'Related sessions:');
+          for (const s of res.sessions) lines.push(`- ${s.title ?? s.session_key} (${s.source}, ${s.session_started_at ?? s.created_at}) [session_key: ${s.session_key}]`);
+        }
+        return text(lines.join('\n'));
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'record_lesson',
+    {
+      title: 'Record a lesson',
+      description:
+        'Save something a future session on this project should know: a root cause, an approach that does not work, a fix, or a constraint the human stated. ' +
+        'Write the title as one specific sentence. Re-recording the same lesson merges with the existing one.',
+      inputSchema: z.object({
+        project: z.string().optional().describe('Repository name. Omit for the default project; null-scope (all projects) is not settable here.'),
+        kind: z.enum(LESSON_KINDS).describe('error | dead_end | fix | correction | insight'),
+        title: z.string().min(4).max(400).describe('The lesson, one specific sentence.'),
+        attempted: z.string().max(600).optional().describe('What was tried.'),
+        resolution: z.string().max(800).optional().describe('What worked, if anything.'),
+        error_type: z.string().max(120).optional(),
+        session_key: z.string().max(300).optional().describe('This session, e.g. "claude:<uuid>", to link the evidence.'),
+      }),
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    async (args) => {
+      try {
+        const { id } = await api.addLesson({ ...args, project: project(args.project) });
+        return text(`Recorded lesson ${id}.`);
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'update_lesson',
+    {
+      title: 'Correct a lesson',
+      description:
+        'Change a recalled lesson: status "resolved" when it is fixed now, "dismissed" when it is wrong or noise (it will stop appearing), ' +
+        '"open" to reopen. Add a resolution to record what worked.',
+      inputSchema: z.object({
+        id: z.uuid(),
+        status: z.enum(LESSON_STATUSES).optional(),
+        resolution: z.string().max(800).optional(),
+        note: z.string().max(500).optional().describe('Why, for the humans reading the board later.'),
+      }),
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    async (args) => {
+      try {
+        const { id, ...patch } = args;
+        if (Object.keys(patch).length === 0) return errorResult('nothing to change');
+        const res = await api.updateLesson(id, patch);
+        return text(`Lesson ${res.id} is now ${res.status}.`);
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'get_session',
+    {
+      title: 'Read a past session',
+      description: 'Fetch one captured session by session_key: title, summary, decisions, files, the lessons it produced, and the (redacted) transcript.',
+      inputSchema: z.object({
+        session_key: z.string().min(1).max(300),
+        include_transcript: z.boolean().optional().describe('Include the transcript text (default false; it can be long).'),
+      }),
+      annotations: { readOnlyHint: true, openWorldHint: false },
+    },
+    async (args) => {
+      try {
+        const row = await api.getSession(args.session_key);
+        if (row === null) return text(`No session ${args.session_key}.`);
+        const { raw_content, ...rest } = row as Record<string, unknown> & { raw_content?: unknown };
+        const out: Record<string, unknown> = { ...rest };
+        if (args.include_transcript === true && typeof raw_content === 'string') out.transcript = raw_content.slice(0, 40_000);
+        return text(JSON.stringify(out, null, 2));
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'stats',
+    {
+      title: 'Memory overview',
+      description: 'Counts for a project (or everything): sessions captured, lessons, open and solved errors, regressions, human instructions.',
+      inputSchema: z.object({ project: z.string().optional() }),
+      annotations: { readOnlyHint: true, openWorldHint: false },
+    },
+    async (args) => {
+      try {
+        return text(JSON.stringify(await api.stats(project(args.project)), null, 2));
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  return server;
+}

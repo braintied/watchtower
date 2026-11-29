@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+# Hook tests: run the real hooks against a stub server and check what
+# they send and print. Needs node, jq, curl. No database.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+TMP="$(mktemp -d)"
+trap 'kill "${STUB_PID:-0}" 2>/dev/null || true; rm -rf "$TMP"' EXIT
+
+PORT=$((20000 + RANDOM % 20000))
+node "$ROOT/test/stub-server.mjs" "$PORT" "$TMP/requests.jsonl" &
+STUB_PID=$!
+for _ in $(seq 1 50); do curl -s "http://127.0.0.1:$PORT/health" >/dev/null 2>&1 && break; sleep 0.1; done
+
+export HOME="$TMP/home"
+mkdir -p "$HOME"
+export WATCHTOWER_SESSION_WEBHOOK_URL="http://127.0.0.1:$PORT/webhooks/session"
+export WATCHTOWER_SESSION_START_URL="http://127.0.0.1:$PORT/webhooks/session-start"
+export WATCHTOWER_URL="http://127.0.0.1:$PORT"
+export WATCHTOWER_API_TOKEN="test-token"
+export WATCHTOWER_SLUG_CACHE_DIR="$TMP/slug-cache"
+
+fail() { echo "FAIL: $*" >&2; exit 1; }
+pass() { echo "ok - $*"; }
+wait_for() { for _ in $(seq 1 50); do grep -qF "$1" "$TMP/requests.jsonl" 2>/dev/null && return 0; sleep 0.1; done; return 1; }
+
+# --- Stop hook: posts failed tool calls, never successful tool output.
+IN=$(jq -n -c --arg t "$ROOT/test/fixtures/claude-transcript.jsonl" --arg cwd "$TMP" '{session_id:"11111111-2222-3333-4444-555555555555", cwd:$cwd, transcript_path:$t}')
+OUT=$(printf '%s' "$IN" | bash "$ROOT/hooks/session-ingest.sh")
+[ "$OUT" = '{"continue": true}' ] || fail "Stop hook output: $OUT"
+wait_for '/webhooks/session"' || fail "Stop hook did not POST"
+REQ=$(grep '/webhooks/session"' "$TMP/requests.jsonl" | tail -1)
+printf '%s' "$REQ" | jq -e '.auth == "Bearer test-token"' >/dev/null || fail "no bearer token"
+printf '%s' "$REQ" | jq -e '.body.metadata.raw_content | test("\\[tool_error:Bash\\] Exit code 1")' >/dev/null || fail "tool error not captured"
+printf '%s' "$REQ" | jq -e '.body.metadata.raw_content | test("SECRET FILE BODY") | not' >/dev/null || fail "successful tool output leaked"
+printf '%s' "$REQ" | jq -e '.body.session_started_at == "2026-11-20T10:00:00Z" and .body.session_ended_at == "2026-11-20T10:09:00Z"' >/dev/null || fail "timestamps"
+printf '%s' "$REQ" | jq -e '.body.session_key | startswith("claude:")' >/dev/null || fail "session key"
+printf '%s' "$REQ" | jq -e '.body.cwd_is_repo == false' >/dev/null || fail "cwd_is_repo"
+pass "Stop hook posts failed tool calls with the token, drops tool output"
+
+# --- Stop hook opt-out.
+: > "$TMP/requests.jsonl"
+printf '%s' "$IN" | WATCHTOWER_CAPTURE_TOOL_ERRORS=0 bash "$ROOT/hooks/session-ingest.sh" >/dev/null
+wait_for '/webhooks/session"' || fail "opt-out Stop hook did not POST"
+grep '/webhooks/session"' "$TMP/requests.jsonl" | tail -1 | jq -e '.body.metadata.raw_content | test("tool_error") | not' >/dev/null || fail "opt-out still sent errors"
+pass "WATCHTOWER_CAPTURE_TOOL_ERRORS=0 sends conversation only"
+
+# --- SessionStart prints the brief as additionalContext, same key as Stop.
+OUT=$(jq -n -c --arg cwd "$TMP" '{session_id:"11111111-2222-3333-4444-555555555555", cwd:$cwd, source:"startup"}' | bash "$ROOT/hooks/session-track.sh")
+printf '%s' "$OUT" | jq -e '.hookSpecificOutput.hookEventName == "SessionStart" and (.hookSpecificOutput.additionalContext | test("STUB BRIEF"))' >/dev/null || fail "SessionStart output: $OUT"
+grep '/webhooks/session-start"' "$TMP/requests.jsonl" | tail -1 | jq -e '.body.recall == true and (.body.session_key | startswith("claude:")) and .body.reason == "startup"' >/dev/null || fail "SessionStart payload"
+pass "SessionStart injects the brief and uses the Stop hook's session key"
+
+# --- SessionStart with recall off prints nothing.
+OUT=$(jq -n -c --arg cwd "$TMP" '{session_id:"abc", cwd:$cwd}' | WATCHTOWER_RECALL=0 bash "$ROOT/hooks/session-track.sh")
+[ -z "$OUT" ] || fail "recall off printed: $OUT"
+pass "WATCHTOWER_RECALL=0 prints nothing"
+
+# --- SessionStart with the server down prints nothing and exits 0 quickly.
+START=$(date +%s)
+OUT=$(jq -n -c --arg cwd "$TMP" '{session_id:"abc", cwd:$cwd}' | WATCHTOWER_SESSION_START_URL="http://127.0.0.1:9/webhooks/session-start" bash "$ROOT/hooks/session-track.sh")
+[ -z "$OUT" ] || fail "server down printed: $OUT"
+[ $(( $(date +%s) - START )) -le 5 ] || fail "server down took too long"
+pass "server down: no output, no hang"
+
+# --- UserPromptSubmit: short prompts skip, long ones query.
+OUT=$(jq -n -c '{prompt:"yes"}' | bash "$ROOT/hooks/prompt-recall.sh")
+[ -z "$OUT" ] || fail "short prompt printed"
+OUT=$(jq -n -c --arg cwd "$TMP" '{prompt:"why does the login TimeoutError keep happening on CI", cwd:$cwd}' | bash "$ROOT/hooks/prompt-recall.sh")
+printf '%s' "$OUT" | jq -e '.hookSpecificOutput.hookEventName == "UserPromptSubmit"' >/dev/null || fail "prompt recall output: $OUT"
+pass "UserPromptSubmit recall"
+
+# --- Braintied's host is refused by every hook.
+: > "$TMP/requests.jsonl"
+ERR=$(printf '%s' "$IN" | WATCHTOWER_SESSION_WEBHOOK_URL="https://ora-watchtower.fly.dev/webhooks/session" bash "$ROOT/hooks/session-ingest.sh" 2>&1 >/dev/null)
+printf '%s' "$ERR" | grep -q "refusing" || fail "hosted URL not refused"
+ERR=$(jq -n -c '{session_id:"abc"}' | WATCHTOWER_SESSION_START_URL="https://ora-watchtower.fly.dev/webhooks/session-start" bash "$ROOT/hooks/session-track.sh" 2>&1 >/dev/null)
+printf '%s' "$ERR" | grep -q "refusing" || fail "hosted start URL not refused"
+pass "ora-watchtower.fly.dev refused"
+
+# --- Installed layout: the hooks work from ~/.claude/hooks/watchtower.
+(cd "$ROOT" && npx --no-install tsx scripts/install-hooks.ts --prompt-recall >/dev/null)
+[ -f "$HOME/.claude/hooks/watchtower/lib/refuse-hosted.sh" ] || fail "installer did not copy lib/"
+[ -f "$HOME/.claude/hooks/watchtower/lib/transcript.jq" ] || fail "installer did not copy transcript.jq"
+jq -e '.hooks.Stop[0].hooks[0].command | test("hooks/watchtower/session-ingest.sh")' "$HOME/.claude/settings.json" >/dev/null || fail "Stop not registered"
+jq -e '[.hooks.UserPromptSubmit[]?.hooks[]?.command] | any(test("prompt-recall"))' "$HOME/.claude/settings.json" >/dev/null || fail "prompt recall not registered"
+ERR=$(printf '%s' "$IN" | WATCHTOWER_SESSION_WEBHOOK_URL="https://ora-watchtower.fly.dev/webhooks/session" bash "$HOME/.claude/hooks/watchtower/session-ingest.sh" 2>&1 >/dev/null)
+printf '%s' "$ERR" | grep -q "refusing" || fail "installed hook does not refuse the hosted URL"
+(cd "$ROOT" && npx --no-install tsx scripts/install-hooks.ts >/dev/null)
+[ "$(jq '[.hooks.Stop[].hooks[]] | length' "$HOME/.claude/settings.json")" = "1" ] || fail "reinstall duplicated the Stop hook"
+(cd "$ROOT" && npx --no-install tsx scripts/uninstall-hooks.ts >/dev/null)
+jq -e '[.hooks[]?[]?.hooks[]?.command] | any(test("watchtower")) | not' "$HOME/.claude/settings.json" >/dev/null || fail "uninstall left hooks registered"
+pass "install, reinstall and uninstall"
+
+echo "all hook tests passed"
