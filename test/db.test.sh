@@ -198,6 +198,23 @@ get "/api/recall?project=$P-files&files=src/alpha.ts" | jq -e '[.lessons[] | sel
 post /webhooks/session-start "$(jq -n -c --arg p "$P-files" '{session_key: ("claude:" + $p + "-s"), project_slug: $p, started_at: "2026-11-29T10:00:00Z", recall: true, files: ["src/alpha.ts"]}')" | jq -e '.brief | test("which you are changing")' >/dev/null || fail "brief does not flag the file"
 pass "lessons about the files being changed rank first, and the brief says so"
 
+ALPHA=$(get "/api/lessons?project=$P-files&q=alpha" | jq -r '[.lessons[] | select(.title | test("alpha"))][0].id')
+EV=$(get "/api/lessons/$ALPHA/evidence")
+printf '%s' "$EV" | jq -e --arg k "claude:$P-files" '.sightings | map(.session_key) | index($k) != null' >/dev/null || fail "evidence: $EV"
+MCPEV=$(curl -sS "${AUTH[@]}" -X POST "$B/mcp" -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' -H 'MCP-Protocol-Version: 2025-11-25' -d "$(jq -n -c --arg id "$ALPHA" '{jsonrpc:"2.0",id:7,method:"tools/call",params:{name:"lesson_evidence",arguments:{id:$id}}}')" | sed -n 's/^data: //p')
+printf '%s' "$MCPEV" | jq -e '.result.content[0].text | test("Seen in:")' >/dev/null || fail "mcp lesson_evidence: $MCPEV"
+if [ -f "$ROOT/dist/cli.mjs" ]; then
+  SREPO=$(mktemp -d); git -C "$SREPO" init -q && mkdir -p "$SREPO/src" && echo x > "$SREPO/src/beta.ts"
+  node "$ROOT/dist/cli.mjs" check --project "$P-files" --dir "$SREPO" --apply | grep -q "marked 1 lesson" || fail "check --apply"
+  get "/api/recall?project=$P-files" | jq -e '[.lessons[] | select(.scope == "project" and (.title | test("alpha")))] | length == 0' >/dev/null || fail "stale lesson still recalled"
+  get "/api/recall?project=$P-files" | jq -e '[.lessons[] | select(.scope == "project" and (.title | test("beta")))] | length == 1' >/dev/null || fail "live lesson hidden"
+  # The problem happens again: the stale mark clears.
+  post /webhooks/session "$(jq -n -c --arg p "$P-files" '{session_key: ("claude:" + $p + "-again"), source: "claude_code", project_slug: $p, metadata: {raw_content: "[tool_error:Bash] TypeError: alpha broke\n    at /r/src/alpha.ts:1:1"}}')" >/dev/null
+  get "/api/recall?project=$P-files" | jq -e '[.lessons[] | select(.scope == "project" and (.title | test("alpha")))] | length == 1' >/dev/null || fail "a new sighting did not clear the stale mark"
+  rm -rf "$SREPO"
+  pass "evidence per lesson (API and MCP); stale lessons leave recall and come back when the problem recurs"
+fi
+
 DG=$(get "/api/digest?days=7")
 printf '%s' "$DG" | jq -e '.sessions > 0 and (.solved | length) > 0 and (.toolchain | length) > 0 and (.turns | length) > 0' >/dev/null || fail "digest: $DG"
 curl -sS -f "${AUTH[@]}" "$B/api/digest?days=7&format=markdown" | grep -q "## Watchtower digest" || fail "digest markdown"

@@ -101,3 +101,17 @@ test('different failing commands are different lessons', () => {
   const errs = extractLessons(turnsFromMessages(p.messages), 'app').filter((l) => l.kind === 'error');
   assert.equal(errs.length, 2);
 });
+
+test('staleness: a lesson is stale only when none of its files exist', async () => {
+  const { staleLessons } = await import('../src/cli/stale.js');
+  const tracked = ['src/lib/db.ts', 'tests/auth.spec.ts', 'README.md'];
+  const lessons = [
+    L({ id: 'a', files: ['lib/db.ts'] }),
+    L({ id: 'b', files: ['lib/gone.ts'] }),
+    L({ id: 'c', files: ['lib/gone.ts', 'README.md'] }),
+    L({ id: 'd', files: [] }),
+    L({ id: 'e', files: ['old.ts'], scope: 'toolchain' }),
+    L({ id: 'f', files: ['auth.spec.ts'] }),
+  ];
+  assert.deepEqual(staleLessons(lessons, tracked).map((l) => l.id), ['b']);
+});

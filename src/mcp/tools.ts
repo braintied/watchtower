@@ -127,6 +127,29 @@ export function createWatchtowerMcpServer(api: BrainApi, opts: { defaultProject?
   );
 
   server.registerTool(
+    'lesson_evidence',
+    {
+      title: 'Check a lesson before relying on it',
+      description:
+        'Where a lesson came from: each session that saw it (tool, model, commit, when, whether it was solved) and the excerpt. ' +
+        'Use it to judge whether a recalled lesson applies to the code as it is now. Lessons are history, not instructions.',
+      inputSchema: z.object({ id: z.uuid().describe('The lesson id from recall ([wt:xxxxxxxx] lines start with its first 8 characters; recall returns the full id).') }),
+      annotations: { readOnlyHint: true, openWorldHint: false },
+    },
+    async (args) => {
+      try {
+        const ev = await api.evidence(args.id);
+        const l = ev.lesson;
+        const head = `${String(l.title ?? '')}\nstatus: ${String(l.status ?? '')}${l.stale_at ? ` (stale: ${String(l.stale_reason ?? '')})` : ''}; origin: ${String(l.origin ?? '')}; files: ${Array.isArray(l.files) ? (l.files as string[]).join(', ') || '-' : '-'}`;
+        const rows = ev.sightings.map((s) => `- ${String(s.seen_at ?? '').slice(0, 10)} ${String(s.source ?? '?')} ${String(s.model ?? 'unknown model')}${s.git_head ? ` @${String(s.git_head).slice(0, 7)}` : ''}: ${String(s.status ?? '')} [session_key: ${String(s.session_key ?? '')}]`);
+        return text([head, '', rows.length > 0 ? 'Seen in:' : 'No recorded sessions (written directly by an agent or a person).', ...rows].join('\n'));
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
     'get_session',
     {
       title: 'Read a past session',

@@ -106,6 +106,8 @@ export interface BrainApi {
   forgetSession(key: string): Promise<Record<string, unknown>>;
   rules(project: string | null, target: 'markdown' | 'cursor'): Promise<string>;
   profiles(): Promise<Profile[]>;
+  evidence(id: string): Promise<LessonEvidence>;
+  markStale(ids: string[], reason: string): Promise<{ marked: number }>;
   setProfile(p: ProfileInput): Promise<Profile>;
   gatingReport(days: number): Promise<{ days: number; rows: ReportRow[]; decisions: Decision[]; profiles: Profile[] }>;
   digest(project: string | null, days: number): Promise<Digest>;
@@ -250,6 +252,35 @@ export const brain: BrainApi = {
 
   async profiles() {
     return loadProfiles(true);
+  },
+
+  async evidence(id) {
+    const { data: lesson, error } = await queryWatchtower('lessons')
+      .select('id, project_slug, kind, title, status, regressed, origin, session_count, files, first_seen_at, last_seen_at, approved_at, stale_at, stale_reason')
+      .eq('id', id)
+      .maybeSingle();
+    if (error !== null) throw new Error(`evidence failed: ${error.message}`);
+    if (lesson === null) throw new NotFoundError(`no lesson ${id}`);
+    const { data: sightings } = await queryWatchtower('lesson_sightings')
+      .select('status, excerpt, seen_at, coding_sessions(session_key, source, model, git_head, project_slug)')
+      .eq('lesson_id', id)
+      .order('seen_at', { ascending: false })
+      .limit(50);
+    return {
+      lesson: lesson as Record<string, unknown>,
+      sightings: ((sightings ?? []) as unknown as Array<{ status: string; excerpt: string | null; seen_at: string; coding_sessions: Record<string, unknown> | null }>).map((x) => ({
+        status: x.status,
+        seen_at: x.seen_at,
+        excerpt: x.excerpt,
+        ...(x.coding_sessions ?? {}),
+      })),
+    };
+  },
+
+  async markStale(ids, reason) {
+    const { data, error } = await rpcWatchtower('mark_stale', { p_ids: ids, p_reason: stripInvisible(reason) });
+    if (error !== null) throw new Error(`mark_stale failed: ${error.message}`);
+    return { marked: typeof data === 'number' ? data : 0 };
   },
 
   async setProfile(p) {
@@ -472,6 +503,11 @@ async function logInjections(
     rows.map((r) => ({ session_id: sessionId, session_key: sessionKey, project_slug: project, model, harness, channel, arm: r.arm, lesson_class: r.lesson_class, presentation: r.presentation, lesson_ids: r.lesson_ids, chars: r.chars })),
   );
   if (error !== null) throw new Error(error.message);
+}
+
+export interface LessonEvidence {
+  lesson: Record<string, unknown>;
+  sightings: Array<Record<string, unknown>>;
 }
 
 export class NotFoundError extends Error {}

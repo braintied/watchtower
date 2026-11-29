@@ -124,6 +124,26 @@ export function brainRoutes(): Hono {
     }
   });
 
+  api.get('/lessons/:id/evidence', async (c) => {
+    const id = c.req.param('id');
+    if (!z.uuid().safeParse(id).success) return c.json({ error: 'id must be a uuid' }, 400);
+    try {
+      return c.json(await brain.evidence(id));
+    } catch (err) {
+      return fail(c, err);
+    }
+  });
+
+  api.post('/lessons/stale', async (c) => {
+    const parsed = z.object({ ids: z.array(z.uuid()).min(1).max(500), reason: z.string().min(3).max(300) }).safeParse(await readJson(c));
+    if (!parsed.success) return c.json({ error: 'Validation failed', issues: z.treeifyError(parsed.error) }, 400);
+    try {
+      return c.json(await brain.markStale(parsed.data.ids, parsed.data.reason));
+    } catch (err) {
+      return fail(c, err);
+    }
+  });
+
   api.patch('/lessons/:id', async (c) => {
     const id = c.req.param('id');
     if (!z.uuid().safeParse(id).success) return c.json({ error: 'id must be a uuid' }, 400);

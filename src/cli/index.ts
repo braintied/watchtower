@@ -23,6 +23,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { mergeRulesBlock, RulesBlockError } from '../brain/rules.js';
 import { planExport, singleTarget } from './export.js';
+import { staleLessons, trackedFiles } from './stale.js';
 import { renderDigest } from '../brain/digest.js';
 import { TURN_CATEGORIES } from '../brain/classify.js';
 import { detectSource, parseExport, toPayloads, type ImportSource } from '../importers.js';
@@ -309,6 +310,29 @@ async function cmdStats(a: Args): Promise<void> {
   process.stdout.write(`${JSON.stringify(await api.stats(flag(a, 'project') ?? null), null, 2)}\n`);
 }
 
+async function checkStale(dir: string, project: string | null, apply: boolean, quiet: boolean): Promise<number> {
+  const tracked = trackedFiles(dir);
+  if (tracked === null) {
+    if (!quiet) process.stdout.write(`${dir} is not a git repository; nothing to check.\n`);
+    return 0;
+  }
+  const api = httpBrain(BASE, TOKEN);
+  const res = await api.recall({ project, limit: 100, include_sessions: false });
+  const stale = staleLessons(res.lessons, tracked);
+  if (!quiet) for (const l of stale) process.stdout.write(`stale: ${l.title.slice(0, 100)} (files: ${(l.files ?? []).join(', ')}) [${l.id}]\n`);
+  if (stale.length > 0 && apply) {
+    const r = await api.markStale(stale.map((l) => l.id), 'cited files no longer exist in the repository');
+    if (!quiet || r.marked > 0) process.stdout.write(`marked ${r.marked} lesson(s) stale; they stop appearing in recall until the problem is seen again\n`);
+  } else if (!quiet) {
+    process.stdout.write(stale.length === 0 ? 'No stale lessons.\n' : `${stale.length} stale lesson(s). Mark them with: watchtower check --apply\n`);
+  }
+  return stale.length;
+}
+
+async function cmdCheck(a: Args): Promise<void> {
+  await checkStale(flag(a, 'dir') ?? process.cwd(), currentProject(a), has(a, 'apply'), false);
+}
+
 async function cmdExportRules(a: Args): Promise<void> {
   const api = httpBrain(BASE, TOKEN);
   const target = flag(a, 'target') ?? 'auto';
@@ -327,6 +351,8 @@ async function cmdExportRules(a: Args): Promise<void> {
     for (const w of plan.warnings) process.stderr.write(`note: ${w}\n`);
     return;
   }
+  // Lessons about deleted code must not become permanent rules.
+  await checkStale(dir, project, true, true).catch(() => 0);
   const md = await api.rules(project, 'markdown');
   let cursor: string | null = null;
   for (const t of plan.targets) {
@@ -447,6 +473,7 @@ const HELP = `watchtower ${WATCHTOWER_VERSION}
   gating [--days 90] [--apply] [--json]      does memory help, per lesson class, model and harness?
   gating set CLASS MODEL HARNESS pilot|on|index_only|off [--presentation full|index] [--holdout 0.15]
   export-rules [--target auto|claude|claude-md|agents|cursor] [--project NAME] [--write] [--dir PATH]
+  check [--project NAME] [--dir PATH] [--apply]   find lessons about files that no longer exist
   forget SESSION_KEY --yes
   install-shell [--shell zsh|bash]
   doctor
@@ -482,6 +509,8 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
       return cmdDigest(a);
     case 'gating':
       return cmdGating(a);
+    case 'check':
+      return cmdCheck(a);
     case 'export-rules':
       return cmdExportRules(a);
     case 'forget':
