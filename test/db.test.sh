@@ -379,6 +379,37 @@ CODE=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$B/api/memory" -H 'Origin
 [ "$CODE" = 403 ] || fail "memory from a browser origin: $CODE"
 pass "memory tool: six commands, generated BRIEF.md, notes stored redacted, traversal/injection/browser refused"
 
+# OTLP receiver: agent telemetry becomes a session with lessons.
+OP="otel$(head -c 4000 /dev/urandom | tr -dc 'a-z' | head -c 8)"
+OSID="$OP-sess"
+otlp() { jq -n -c --arg s "$OSID" --arg p "$OP" --arg m "$1" --arg t "$2" '{resourceLogs: [{resource: {attributes: [{key: "service.name", value: {stringValue: "claude-code"}}, {key: "watchtower.project", value: {stringValue: $p}}]}, scopeLogs: [{logRecords: [
+  {timeUnixNano: ($t + "000000000"), attributes: [{key: "event.name", value: {stringValue: "tool_result"}}, {key: "session.id", value: {stringValue: $s}}, {key: "tool_name", value: {stringValue: "Bash"}}, {key: "success", value: {stringValue: "false"}}, {key: "tool_input", value: {stringValue: "npm run build"}}, {key: "error", value: {stringValue: $m}}, {key: "user.email", value: {stringValue: "nobody@example.com"}}]},
+  {timeUnixNano: ($t + "500000000"), attributes: [{key: "event.name", value: {stringValue: "api_request"}}, {key: "session.id", value: {stringValue: $s}}, {key: "model", value: {stringValue: "otel-test-model"}}]}
+]}]}]}'; }
+post /v1/logs "$(otlp "Error: Cannot find module otelpkg-$OP" 1795000000)" | jq -e '. == {}' >/dev/null || fail "otlp logs response"
+post /v1/logs "$(otlp "Error: Cannot find module otelpkg-$OP" 1795000100)" >/dev/null
+S=$(get "/api/sessions/claude:$OSID")
+printf '%s' "$S" | jq -e --arg p "$OP" '(.session.project_slug // .project_slug) == $p' >/dev/null || fail "otel session: $S"
+printf '%s' "$S" | grep -q "nobody@example.com" && fail "otel stored an identity attribute"
+get "/api/recall?project=$OP&limit=50" | jq -e '[.lessons[] | select(.scope == "project" and .kind == "error" and (.title | test("otelpkg")))] | length == 1' >/dev/null || fail "otel lesson"
+# A session the hook already captured is never replaced by its telemetry.
+HK="$OP-hooked"
+post /webhooks/session "$(jq -n -c --arg k "claude:$HK" --arg p "$OP" '{session_key: $k, source: "claude_code", project_slug: $p, metadata: {raw_content: "[user] the full transcript"}}')" >/dev/null
+OSID="$HK" post /v1/logs "$(OSID="$HK"; otlp "Error: other" 1795000200)" >/dev/null
+get "/api/sessions/claude:$HK" | jq -e 'tostring | contains("the full transcript")' >/dev/null || fail "otel replaced a hook-captured session"
+CODE=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$B/v1/logs" -H 'Content-Type: application/x-protobuf' "${AUTH[@]}" --data-binary 'x')
+[ "$CODE" = 415 ] || fail "protobuf: $CODE"
+CODE=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$B/v1/logs" -H 'Origin: https://evil.example' -H 'Content-Type: text/plain' -d '{}')
+[ "$CODE" = 403 ] || fail "otlp from a browser origin: $CODE"
+if [ -n "${DATABASE_URL:-}" ] && command -v psql >/dev/null; then
+  [ "$(psql -X -q -t -w "$DATABASE_URL" -c "SELECT model FROM watchtower.coding_sessions WHERE session_key = 'claude:$OSID'" | tr -d ' ')" = otel-test-model ] || fail "otel model"
+fi
+curl -sS -f "${AUTH[@]}" -X DELETE "$B/api/sessions/claude:$OSID" >/dev/null
+if [ -n "${DATABASE_URL:-}" ] && command -v psql >/dev/null; then
+  [ "$(psql -X -q -t -w "$DATABASE_URL" -c "SELECT count(*) FROM watchtower.otel_messages WHERE session_key = 'claude:$OSID'" | tr -d ' ')" = 0 ] || fail "forget left telemetry behind"
+fi
+pass "otlp receiver: telemetry becomes a session and lessons, identity dropped, hook captures win, protobuf and browsers refused"
+
 if [ -n "${WATCHTOWER_INFORM_URL:-}" ]; then
   IB="$WATCHTOWER_INFORM_URL"
   ipost() { curl -sS -f "${AUTH[@]}" -X POST "$IB$1" -H 'Content-Type: application/json' -d "$2"; }

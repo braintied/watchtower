@@ -472,6 +472,32 @@ const memory = betaMemoryTool(watchtowerMemory(httpBrain(), { project: 'my-repo'
 
 Paths outside `/memories` (including URL-encoded `..`) are refused, generated files are read-only, and writes from a browser origin are refused like every other write. Notes stay notes: they never become lessons or rules on their own, because self-written memory is what hurt in the benchmarks. Any other agent can use the same store through `POST /api/memory` (`{project, model, command: {...}}`), which returns `{text, is_error}`.
 
+## Telemetry in: the OpenTelemetry receiver
+
+Agents that export OpenTelemetry can send it to Watchtower with no hook or adapter: `POST /v1/logs` and `/v1/traces` accept OTLP/HTTP **JSON** (gzip is fine; binary protobuf gets a 415). Each agent session becomes a Watchtower session under the same key the hook or adapter would use. It then gets lessons, error fingerprints, turns and failure recall like any other capture.
+
+```bash
+# Claude Code
+export CLAUDE_CODE_ENABLE_TELEMETRY=1 OTEL_LOGS_EXPORTER=otlp
+export OTEL_EXPORTER_OTLP_PROTOCOL=http/json OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:5003
+export OTEL_RESOURCE_ATTRIBUTES=watchtower.project=my-repo   # optional: which project
+# export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer $WATCHTOWER_API_TOKEN"
+```
+
+```toml
+# Codex (~/.codex/config.toml)
+[otel]
+exporter = { otlp-http = { endpoint = "http://localhost:5003/v1/logs", protocol = "json" } }
+```
+
+What to expect:
+- **Telemetry is thinner than a transcript.** Every emitter redacts prompts, responses and tool input by default. Watchtower then learns from what remains: which tools failed, with which errors, and on which model. Opt in on the agent's side (Claude Code: `OTEL_LOG_USER_PROMPTS=1`, `OTEL_LOG_TOOL_DETAILS=1`; Codex: `log_user_prompt = true`) for prompts and commands.
+- **It only fills gaps.** A session the Stop hook or a disk adapter already captured is never replaced by its telemetry.
+- **Identity is dropped.** Emitters attach `user.email`, account and organization ids and host names. Watchtower keeps only role, text (redacted), tool, model and time.
+- **Forgetting forgets it.** `watchtower forget` and retention also delete the stored telemetry.
+- **Mapping.** It reads Claude Code's and Codex's events, whose names were checked against their docs and source in late 2026. With `WATCHTOWER_OTEL_GENAI=1` it also reads generic OpenTelemetry GenAI `execute_tool` spans. Those conventions are still in Development status, so this is opt-in.
+- **Turning it off.** `WATCHTOWER_OTEL=off` disables the receiver.
+
 ## Intent: from a short request to a brief
 
 You say "make the checkout tests reliable". Watchtower knows what the words leave out, and assembles it into a task brief any agent can act on:
@@ -783,6 +809,7 @@ streaming reducer that drops successful tool output) and
 | GET | `/api/rules?project=&target=markdown\|cursor` | The rules block |
 | GET | `/api/digest?project=&days=&format=json\|markdown` | The digest |
 | POST | `/api/memory` | One memory-tool command: `{project, model?, command: {command: "view", path: "/memories"}}` → `{text, is_error}` |
+| POST | `/v1/logs`, `/v1/traces` | OTLP/HTTP JSON from any agent's telemetry |
 | GET | `/board` | The board |
 | POST | `/mcp` | MCP over Streamable HTTP |
 | GET/POST/PUT | `/api/inngest` | Where the local Inngest finds the analyzer functions |
@@ -799,6 +826,7 @@ In schema `watchtower` (`migrations/001_init.sql`, `002_brain.sql`):
 | `turns` | Every turn: `role`, `category`, `categories`, `confidence`, `classified_by`, redacted `text`, `occurred_at`, full-text `search` |
 | `session_chunks` | Embedded transcript slices, written only by the optional analyzer |
 | `memory_files` | Notes written through the memory tool (`/memories/notes/**`), per project, redacted |
+| `otel_messages` | Messages rebuilt from agent telemetry: role, redacted text, tool, model, time |
 | `schema_migrations` | Which migration files have been applied |
 
 SQL functions, callable through PostgREST: `record_lessons`,
@@ -855,6 +883,8 @@ needs. Outside compose, put these in `.env.local`:
 | `WATCHTOWER_REST_URL` | none | The server, with a bare PostgREST. Wins over `SUPABASE_URL` |
 | `SUPABASE_URL` | none | The server, with a Supabase project (writes to `/rest/v1`) |
 | `SUPABASE_SERVICE_KEY` | none | The server. A key your PostgREST accepts |
+| `WATCHTOWER_OTEL` | `on` | `off` disables `/v1/logs` and `/v1/traces` |
+| `WATCHTOWER_OTEL_GENAI` | unset | `1` also reads generic OpenTelemetry GenAI `execute_tool` spans (Development-status conventions) |
 | `WATCHTOWER_SESSION_WEBHOOK_URL` | `http://localhost:5003/webhooks/session` | Hooks |
 | `WATCHTOWER_SESSION_START_URL` | `http://localhost:5003/webhooks/session-start` | Hooks |
 | `WATCHTOWER_URL` | derived from the webhook URL | Hooks' recall, MCP stdio client |

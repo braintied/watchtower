@@ -20,6 +20,7 @@ import { handleSessionWebhook } from './webhook/session.js';
 import { handleSessionStartWebhook } from './webhook/session-start.js';
 import { brainRoutes } from './api/routes.js';
 import { bearerAuth, rejectCrossOrigin } from './api/auth.js';
+import { otlpHandler } from './otel/receiver.js';
 import { brain } from './brain/service.js';
 import { createWatchtowerMcpServer } from './mcp/tools.js';
 import { assertDbConfigured, pingDb } from './lib/db.js';
@@ -41,6 +42,7 @@ const sameOrigin = rejectCrossOrigin(process.env.WATCHTOWER_ALLOWED_ORIGINS);
 app.use('/webhooks/*', sameOrigin);
 app.use('/api/*', sameOrigin);
 app.use('/mcp', sameOrigin);
+app.use('/v1/*', sameOrigin);
 
 const allFunctions = [createSessionScanner(inngest), createSessionAnalyzer(inngest), createRetention(inngest)];
 
@@ -62,6 +64,21 @@ const limit = bodyLimit({ maxSize: 16 * 1024 * 1024, onError: (c) => c.json({ er
 app.use('/webhooks/*', auth, limit);
 app.post('/webhooks/session', handleSessionWebhook);
 app.post('/webhooks/session-start', handleSessionStartWebhook);
+
+// OTLP/HTTP JSON receiver: agent telemetry becomes sessions. Each
+// reconstructed session goes through the same webhook, with the caller's
+// own credentials, so it is redacted, extracted and authorized alike.
+app.use('/v1/*', auth, limit);
+for (const signal of ['logs', 'traces'] as const) {
+  app.post(`/v1/${signal}`, (c) =>
+    otlpHandler(signal, (payload) => {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      const authz = c.req.header('authorization');
+      if (authz !== undefined) headers.Authorization = authz;
+      return Promise.resolve(app.fetch(new Request('http://watchtower.internal/webhooks/session', { method: 'POST', headers, body: JSON.stringify(payload) })));
+    })(c),
+  );
+}
 
 // Every /api route needs the token, except Inngest's (it signs its own).
 // Guarding the prefix, not a list, means a new route cannot ship open.

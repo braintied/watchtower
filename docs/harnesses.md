@@ -5,7 +5,8 @@ Watchtower does not depend on any one agent. Every harness reaches it through th
 1. **MCP tools.** Every MCP client supports tools: `recall`, `expand_intent`, `lesson_evidence`, `search_history`, `record_lesson`, `update_lesson`, `digest`, `get_session`, `stats`. Use stdio (`node dist/mcp/stdio.mjs`) or Streamable HTTP (`http://localhost:5003/mcp`).
 2. **Files in the repo.** `watchtower export-rules --write` (AGENTS.md and each tool's native rules file) and `watchtower export-skills --write` (Agent Skills).
 3. **Hooks**, through one vocabulary: `watchtower hook EVENT --harness NAME`. It reads the harness's hook JSON on stdin and prints Claude Code-style JSON (`--format claude`, the default) or plain text (`--format text`). If the server is slow or absent, it prints nothing and exits 0.
-4. **Capture**: the Stop hook (Claude Code), `watchtower sync` (Codex, Cursor, OpenCode, Grok, the terminal, Claude Code auto memory), `watchtower import` (chat exports), or a POST from anything.
+4. **Capture**: the Stop hook (Claude Code), `watchtower sync` (Codex, Cursor, OpenCode, Grok, the terminal, Claude Code auto memory), `watchtower import` (chat exports), OpenTelemetry (`/v1/logs`, `/v1/traces`: any agent that exports OTLP/HTTP JSON), or a POST from anything.
+5. **Anthropic's memory tool**: `POST /api/memory`, or `watchtowerMemory()` with the SDK's `betaMemoryTool`.
 
 ## The hook vocabulary
 

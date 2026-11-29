@@ -10,7 +10,8 @@
 agent on their machine (any model)
         |                                   ^
         v                                   |  brief (SessionStart additionalContext)
-Stop / SessionStart hook   or   disk adapter|  MCP tools (stdio or /mcp)
+Stop / SessionStart hook, disk adapter,     |  MCP tools (stdio or /mcp)
+or OTLP telemetry (/v1/logs, /v1/traces)    |  memory tool (/api/memory)
         |                                   |
         v                                   |
 POST http://localhost:5003/webhooks/session |
@@ -52,6 +53,9 @@ Fly.io) live in [README.md](../README.md). Agents:
 |-----------|-------------|
 | Transcripts never reach Braintied | `hooks/lib/refuse-hosted.sh`; hooks refuse to post when it is missing |
 | Successful tool output never leaves the machine | `hooks/lib/transcript-line.jq` |
+| Telemetry keeps no identity and no successful tool output | `src/otel/genai.ts` reads only role, text, tool, model and time, and reads `output` only from failed calls |
+| Telemetry never replaces a richer capture | `store` in `src/otel/receiver.ts` skips sessions that already hold a transcript |
+| Memory-tool paths stay under `/memories` | `safePath` in `src/brain/memory-tool.ts` |
 | Secrets are stripped before storage | `src/lib/redact.ts`, on ingest and on every lesson write |
 | A web page cannot write lessons | `rejectCrossOrigin` in `src/api/auth.ts` |
 | A repeated Stop does not double count | `watchtower.record_lessons` (sightings keyed by lesson and session) |
