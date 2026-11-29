@@ -288,4 +288,28 @@ if [ -f "$ROOT/dist/cli.mjs" ]; then
   pass "native memory: feedback imported, personal and injected notes refused, incremental, never a rule unapproved, deduped against what Claude loads"
 fi
 
+# ─── intent: a short request becomes a brief from history ───────────────────
+IP="$P-intent"; IM="intent-model-$(head -c 4000 /dev/urandom | LC_ALL=C tr -dc 'a-z' | cut -c1-8)"
+post /webhooks/session "$(jq -n -c --arg p "$IP" '{session_key: ("claude:" + $p + "-1"), source: "claude_code", project_slug: $p, metadata: {raw_content: "[user] Fix the flaky checkout test\n[tool:Bash] npx playwright test checkout.spec.ts\n[tool_error:Bash] TimeoutError: checkout button never appeared\n    at /r/tests/checkout.spec.ts:9:1\n[tool:Bash] npm run mock:payments\n[tool:Bash] npx playwright test checkout.spec.ts\n[assistant] Passing now.\n[user] Never call the real payment sandbox from tests, keep everything mocked."}}')" >/dev/null
+post /webhooks/session "$(jq -n -c --arg p "$IP" '{session_key: ("claude_ai:" + $p + "-idea"), source: "claude_ai", project_slug: $p, messages: [{role: "user", content: "What if the checkout tests ran against a recorded payment fixture instead of mocks? Imagine replaying real responses.", timestamp: "2026-11-20T10:00:00Z"}, {role: "assistant", content: "That could work.", timestamp: "2026-11-20T10:01:00Z"}]}')" >/dev/null
+ICID=$(get "/api/lessons?project=$IP" | jq -r '[.lessons[] | select(.kind == "correction")][0].id')
+curl -sS -f "${AUTH[@]}" -X PATCH "$B/api/lessons/$ICID" -H 'Content-Type: application/json' -d '{"approved": true}' >/dev/null
+post /webhooks/session-start "$(jq -n -c --arg p "$IP" --arg m "$IM" '{session_key: ("claude:" + $p + "-2"), project_slug: $p, started_at: "2026-11-29T10:00:00Z", model: $m}')" >/dev/null
+IR=$(post /api/intent "$(jq -n -c --arg p "$IP" --arg m "$IM" '{instruction: "make the checkout tests reliable", project: $p, session_key: ("claude:" + $p + "-2"), model: $m, harness: "claude_code"}')")
+MD=$(printf '%s' "$IR" | jq -r .markdown)
+for want in "The request, verbatim:** make the checkout tests reliable" "Never call the real payment sandbox" "recorded payment fixture" "checkout button never appeared" "npx playwright test checkout.spec.ts" "Open questions" "Suggested approach"; do
+  printf '%s' "$MD" | grep -qF "$want" || fail "intent brief missing \"$want\": $MD"
+done
+printf '%s' "$MD" | grep -q "### Inferred" && fail "inferred section without refine"
+printf '%s' "$IR" | jq -e '.pack.verification | index("npx playwright test checkout.spec.ts") != null' >/dev/null || fail "verification command"
+get "/api/gating?days=1" | jq -e --arg m "$IM" '[.rows[] | select(.model == $m)] | length > 0' >/dev/null || fail "intent use not logged for measurement"
+# refine with no model configured: facts only, no error
+post /api/intent "$(jq -n -c --arg p "$IP" '{instruction: "make the checkout tests reliable", project: $p, refine: true}')" | jq -e '.pack.inferred == null and (.markdown | length > 100)' >/dev/null || fail "refine without a model"
+MI=$(curl -sS "${AUTH[@]}" -X POST "$B/mcp" -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' -H 'MCP-Protocol-Version: 2025-11-25' -d "$(jq -n -c --arg p "$IP" '{jsonrpc:"2.0",id:11,method:"tools/call",params:{name:"expand_intent",arguments:{instruction:"make the checkout tests reliable",project:$p}}}')" | sed -n 's/^data: //p')
+printf '%s' "$MI" | jq -e '.result.content[0].text | test("recorded payment fixture")' >/dev/null || fail "mcp expand_intent: $MI"
+if [ -f "$ROOT/dist/cli.mjs" ]; then
+  echo "make the checkout tests reliable" | node "$ROOT/dist/cli.mjs" intent --project "$IP" | grep -q "Never call the real payment sandbox" || fail "cli intent from stdin"
+fi
+pass "intent: preferences, earlier ideas from another tool, pitfalls, verification commands and open questions; MCP, CLI; logged for measurement"
+
 echo "all integration tests passed ($P)"

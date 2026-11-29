@@ -9,7 +9,8 @@
  */
 
 import type { RecalledLesson, RecalledSession } from '../brain/brief.js';
-import type { BrainApi, LessonEvidence, LessonPatch, NewLesson, ProfileInput, RecallInput, TurnHit, TurnSearch } from '../brain/service.js';
+import type { BrainApi, IntentInput, LessonEvidence, LessonPatch, NewLesson, ProfileInput, RecallInput, TurnHit, TurnSearch } from '../brain/service.js';
+import type { IntentPack } from '../brain/intent.js';
 import type { Digest } from '../brain/digest.js';
 import type { Decision, Profile, ReportRow } from '../brain/gating.js';
 import { DEFAULT_WATCHTOWER_URL } from '../types.js';
@@ -60,6 +61,7 @@ export function httpBrain(baseUrl = process.env.WATCHTOWER_URL ?? DEFAULT_WATCHT
       call<{ categories: Array<{ category: string; turns: number; sessions: number; last_at: string }> }>('GET', `/api/turns/stats${qs({ project, days })}`).then((r) => r.categories),
     relabelTurn: (id, category) => call<{ id: string; category: string }>('PATCH', `/api/turns/${encodeURIComponent(id)}`, { category }),
     forgetSession: (key: string) => call<Record<string, unknown>>('DELETE', `/api/sessions/${encodeURIComponent(key)}`),
+    intent: (i: IntentInput) => call<{ pack: IntentPack; markdown: string }>('POST', '/api/intent', i),
     evidence: (id: string) => call<LessonEvidence>('GET', `/api/lessons/${encodeURIComponent(id)}/evidence`),
     markStale: (ids: string[], reason: string) => call<{ marked: number }>('POST', '/api/lessons/stale', { ids, reason }),
     profiles: () => call<{ profiles: Profile[] }>('GET', '/api/gating/profiles').then((r) => r.profiles),

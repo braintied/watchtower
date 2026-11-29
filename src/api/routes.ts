@@ -12,7 +12,7 @@
 
 import { Hono, type Context } from 'hono';
 import { z } from 'zod';
-import { brain, InvalidLessonError, LessonPatchSchema, NewLessonSchema, NotFoundError, ProfileInputSchema, TurnSearchSchema } from '../brain/service.js';
+import { brain, IntentInputSchema, InvalidLessonError, LessonPatchSchema, NewLessonSchema, NotFoundError, ProfileInputSchema, TurnSearchSchema } from '../brain/service.js';
 import { TURN_CATEGORIES } from '../brain/classify.js';
 import { renderBrief } from '../brain/brief.js';
 import { renderDigest } from '../brain/digest.js';
@@ -119,6 +119,18 @@ export function brainRoutes(): Hono {
     if (!parsed.success) return c.json({ error: 'Validation failed', issues: z.treeifyError(parsed.error) }, 400);
     try {
       return c.json(await brain.addLesson(parsed.data), 201);
+    } catch (err) {
+      return fail(c, err);
+    }
+  });
+
+  api.post('/intent', async (c) => {
+    const parsed = IntentInputSchema.safeParse(await readJson(c));
+    if (!parsed.success) return c.json({ error: 'Validation failed', issues: z.treeifyError(parsed.error) }, 400);
+    try {
+      const r = await brain.intent(parsed.data);
+      if (param(c, 'format') === 'markdown') return c.text(r.markdown, 200, { 'Content-Type': 'text/markdown; charset=utf-8' });
+      return c.json(r);
     } catch (err) {
       return fail(c, err);
     }

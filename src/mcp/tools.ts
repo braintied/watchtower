@@ -127,6 +127,34 @@ export function createWatchtowerMcpServer(api: BrainApi, opts: { defaultProject?
   );
 
   server.registerTool(
+    'expand_intent',
+    {
+      title: 'Understand what the human wants',
+      description:
+        'Call at the start of a substantial request. Returns a task brief built from the human\'s own history: what they asked for before, ' +
+        'earlier ideas and plans on the topic (from any tool), related past sessions, known pitfalls and fixes, commands that verified fixes, ' +
+        'and the open questions history cannot answer. Show the questions to the human before building. With refine=true and a model configured ' +
+        'on the server, adds clearly labelled guesses.',
+      inputSchema: z.object({
+        instruction: z.string().min(3).max(8000).describe('The human\'s request, verbatim.'),
+        project: z.string().optional().describe('Repository name; omit for the default project.'),
+        files: z.array(z.string()).max(100).optional().describe('Files the request involves, if known.'),
+        refine: z.boolean().optional().describe('Add model-inferred goal, assumptions and questions (labelled as guesses).'),
+        session_key: z.string().max(300).optional().describe('This session, e.g. "claude:<uuid>", so the use can be measured.'),
+      }),
+      annotations: { readOnlyHint: true, openWorldHint: false },
+    },
+    async (args) => {
+      try {
+        const r = await api.intent({ ...args, project: project(args.project) });
+        return text(r.markdown);
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
     'lesson_evidence',
     {
       title: 'Check a lesson before relying on it',

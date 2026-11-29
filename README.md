@@ -200,6 +200,8 @@ Claude Code session mid-task can search it:
 | `get_session` | One past session: summary, decisions, files, its lessons, optionally the transcript |
 | `search_history` | Everything said and done, by label (`idea`, `planning`, `personal`, …), role, project, time and text |
 | `digest` | What happened over a period: solved (with time to fix), regressions, struggles, toolchain errors, ideas and plans |
+| `expand_intent` | A task brief for a request: your preferences, earlier ideas and plans, pitfalls, verification commands, open questions |
+| `lesson_evidence` | Where a lesson came from: sessions, tools, models, commits |
 | `stats` | Counts: sessions, lessons, open and solved errors, regressions |
 
 Over stdio (the MCP process needs the server URL, never database
@@ -398,6 +400,9 @@ Turns are redacted like everything else before they are stored.
 | `watchtower stats [--project NAME]` | Counts, including turns per label over 30 days |
 | `watchtower digest [--days 7] [--project NAME]` | What happened: sessions by tool and project, solved errors and time to fix, regressions, unsolved struggles, toolchain errors, your ideas and plans |
 | `watchtower export-rules [--target claude\|agents\|cursor] [--write]` | Promote lessons into the repo's own instruction files |
+| `watchtower intent "REQUEST" [--refine] [--json]` | A task brief from your history; pipe it into any agent |
+| `watchtower gating [--apply]`, `watchtower gating set …` | Does memory help, per lesson class, model and harness |
+| `watchtower check [--apply]` | Mark lessons about deleted files stale |
 | `watchtower forget SESSION_KEY --yes` | Delete a session and what was learned only from it |
 | `watchtower install-shell` | Terminal capture |
 | `watchtower doctor` | Check the server, token, hooks, adapters and terminal capture |
@@ -438,6 +443,26 @@ that origin to `WATCHTOWER_ALLOWED_ORIGINS` so its writes are accepted.
 - `WATCHTOWER_RETENTION_DAYS=90` forgets sessions older than 90 days,
   daily (Inngest job `watchtower/retention`). Unset keeps everything.
 - MCP tools cannot delete anything; forgetting is for you, not agents.
+
+## Intent: from a short request to a brief
+
+You say "make the checkout tests reliable". Watchtower knows what the words leave out, and assembles it into a task brief any agent can act on:
+- the request, verbatim;
+- what you have asked for before on this project;
+- ideas and plans you had on the topic in any tool (a claude.ai brainstorm counts);
+- related past sessions;
+- known pitfalls and their fixes;
+- the commands that verified fixes before;
+- the open questions history cannot answer.
+
+```bash
+watchtower intent "make the checkout tests reliable"           # print the brief
+watchtower intent "make the checkout tests reliable" | claude  # or hand it to any agent
+```
+
+Agents call it as the `expand_intent` MCP tool. The Claude Code plugin adds `/watchtower:intent <request>`, which fetches the brief, asks you the open questions, then researches, compares approaches and builds.
+
+The brief is built from evidence, not written by a model, because model-written expansions don't reliably help (AGENTS.md study v3; SkillsBench v4). With `--refine` and a configured model, it adds a section headed **Inferred … (guesses: confirm with the human)**, which gets the same redaction and injection checks as lessons. Each use is logged, so it can be measured like lessons.
 
 ## Does memory help? Per-model gating
 

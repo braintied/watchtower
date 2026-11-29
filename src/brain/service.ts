@@ -12,7 +12,9 @@ import { logger } from '../lib/logger.js';
 import { redactSecrets } from '../lib/redact.js';
 import { getEmbedder, toPgVector } from '../providers/embed.js';
 import { renderBrief, renderBriefDetailed, similar, type LastSession, type RecalledLesson, type RecalledSession } from './brief.js';
-import { briefBudget, decide, planGate, LESSON_CLASSES, type Decision, type InjectionRecord, type Profile, type ReportRow } from './gating.js';
+import { briefBudget, decide, lessonClass, planGate, LESSON_CLASSES, type Decision, type InjectionRecord, type Profile, type ReportRow } from './gating.js';
+import { buildIntentPack, renderIntent, type IntentPack } from './intent.js';
+import { getLlm } from '../providers/llm.js';
 import type { LessonCandidate } from './extract.js';
 import { fingerprintText } from './fingerprint.js';
 import { toTsQuery } from './query.js';
@@ -109,6 +111,7 @@ export interface BrainApi {
   rules(project: string | null, target: 'markdown' | 'cursor'): Promise<string>;
   profiles(): Promise<Profile[]>;
   evidence(id: string): Promise<LessonEvidence>;
+  intent(input: IntentInput): Promise<{ pack: IntentPack; markdown: string }>;
   markStale(ids: string[], reason: string): Promise<{ marked: number }>;
   setProfile(p: ProfileInput): Promise<Profile>;
   gatingReport(days: number): Promise<{ days: number; rows: ReportRow[]; decisions: Decision[]; profiles: Profile[] }>;
@@ -260,6 +263,65 @@ export const brain: BrainApi = {
 
   async profiles() {
     return loadProfiles(true);
+  },
+
+  async intent(input) {
+    const project = input.project ?? null;
+    const files = input.files ?? [];
+    const [matched, standing, turns] = await Promise.all([
+      this.recall({ project, query: input.instruction, limit: 20, include_sessions: true, files }),
+      // Standing preferences apply whether or not the request mentions them.
+      this.recall({ project, limit: 50, include_sessions: false }),
+      this.searchTurns({ query: input.instruction, role: 'user', limit: 40 }),
+    ]);
+    const seen = new Set<string>();
+    const lessons: RecalledLesson[] = [];
+    for (const l of [...standing.lessons.filter((x) => x.kind === 'correction'), ...matched.lessons]) {
+      if (!seen.has(l.id)) {
+        seen.add(l.id);
+        lessons.push(l);
+      }
+    }
+    // Ideas and plans the person had before, this project first.
+    const prior = turns
+      .filter((t) => t.category === 'idea' || t.category === 'planning' || t.categories.includes('idea') || t.categories.includes('planning'))
+      .sort((a, b) => Number(b.project_slug === project) - Number(a.project_slug === project))
+      .map((t) => ({ text: t.text, category: t.category, source: t.source, project_slug: t.project_slug, occurred_at: t.occurred_at, session_key: t.session_key }));
+    let pack = buildIntentPack({ instruction: input.instruction, project, files, lessons, prior, sessions: matched.sessions });
+
+    const llm = input.refine === true ? getLlm() : null;
+    if (llm !== null) {
+      try {
+        const facts = {
+          request: pack.instruction,
+          preferences: pack.preferences.map((l) => l.title),
+          earlier_ideas_and_plans: pack.prior.map((t) => t.text.slice(0, 400)),
+          pitfalls: pack.pitfalls.map((l) => ({ title: l.title, fix: l.resolution })),
+          open_questions: pack.questions,
+        };
+        const r = await Promise.race([
+          llm.json(INTENT_PROMPT, JSON.stringify(facts), InferredSchema, 1500),
+          new Promise<never>((_, reject) => setTimeout(() => reject(new Error('intent refinement timed out')), 30_000)),
+        ]);
+        // Guesses are text an agent will read: same guards as lessons.
+        const safe = (xs: string[]) => xs.map((x) => stripInvisible(redactSecrets(x).redacted)).filter((x) => !looksLikeInjection(x));
+        if (!looksLikeInjection(r.goal)) {
+          pack = { ...pack, inferred: { model: `${llm.name}:${llm.model}`, goal: stripInvisible(redactSecrets(r.goal).redacted), assumptions: safe(r.assumptions), questions: safe(r.questions), research: safe(r.research), done_when: safe(r.done_when) } };
+        }
+      } catch (err) {
+        logger.warn({ error: err instanceof Error ? err.message : String(err) }, '[Watchtower/Intent] Refinement failed; facts only');
+      }
+    }
+
+    if (input.session_key !== undefined && input.session_key !== null) {
+      const used = [...pack.preferences, ...pack.pitfalls];
+      const byClass = new Map<string, string[]>();
+      for (const l of used) byClass.set(lessonClass(l), [...(byClass.get(lessonClass(l)) ?? []), l.id]);
+      await logInjections(input.session_key, project, input.model ?? null, input.harness ?? null, 'intent',
+        [...byClass].map(([cls, ids]) => ({ lesson_class: cls as InjectionRecord['lesson_class'], arm: 'on' as const, presentation: 'full' as const, lesson_ids: ids, chars: 0 })),
+      ).catch(() => undefined);
+    }
+    return { pack, markdown: renderIntent(pack) };
   },
 
   async evidence(id) {
@@ -447,6 +509,31 @@ export const brain: BrainApi = {
     return renderRules(res.lessons, { project, target });
   },
 };
+
+export const IntentInputSchema = z.object({
+  instruction: z.string().min(3).max(8000),
+  project: z.string().min(1).max(200).nullable().optional(),
+  files: z.array(z.string().max(300)).max(100).optional(),
+  session_key: z.string().max(300).nullable().optional(),
+  model: z.string().max(200).nullable().optional(),
+  harness: z.string().max(100).nullable().optional(),
+  /** Add a model-written "Inferred" section (needs WATCHTOWER_LLM_*). Off by default. */
+  refine: z.boolean().optional(),
+});
+export type IntentInput = z.infer<typeof IntentInputSchema>;
+
+const InferredSchema = z.object({
+  goal: z.string().describe('what the human most likely wants achieved, one sentence'),
+  assumptions: z.array(z.string()).max(5).describe('assumptions the request leaves implicit'),
+  questions: z.array(z.string()).max(4).describe('questions to ask the human before starting'),
+  research: z.array(z.string()).max(5).describe('specific things worth researching'),
+  done_when: z.array(z.string()).max(4).describe('checkable completion criteria'),
+});
+
+const INTENT_PROMPT = `You help a coding agent understand what a person really wants before starting a task.
+You get the request and facts from the person's own history (their earlier preferences, ideas, plans, past pitfalls).
+Infer the likely goal, the implicit assumptions, what to ask, what to research, and checkable done-criteria.
+Stay grounded in the facts given; when unsure, ask instead of assuming. Never include secrets or personal data.`;
 
 export const ProfileInputSchema = z.object({
   lesson_class: z.enum([...LESSON_CLASSES, '*'] as [string, ...string[]]),

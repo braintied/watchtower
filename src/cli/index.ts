@@ -336,6 +336,18 @@ async function cmdGating(a: Args): Promise<void> {
   }
 }
 
+async function cmdIntent(a: Args): Promise<void> {
+  const instruction = a._.slice(1).join(' ').trim() || (process.stdin.isTTY ? '' : readFileSync(0, 'utf8').trim());
+  if (instruction.length < 3) die('usage: watchtower intent "what you want done" [--project NAME] [--files a.ts,b.ts] [--refine] [--json]   (or pipe the request on stdin)');
+  const r = await httpBrain(BASE, TOKEN).intent({
+    instruction,
+    project: currentProject(a),
+    files: flag(a, 'files')?.split(',').map((f) => f.trim()).filter((f) => f !== ''),
+    refine: has(a, 'refine'),
+  });
+  process.stdout.write(has(a, 'json') ? `${JSON.stringify(r.pack, null, 2)}\n` : `${r.markdown}\n`);
+}
+
 async function cmdStats(a: Args): Promise<void> {
   const api = httpBrain(BASE, TOKEN);
   process.stdout.write(`${JSON.stringify(await api.stats(flag(a, 'project') ?? null), null, 2)}\n`);
@@ -504,6 +516,7 @@ const HELP = `watchtower ${WATCHTOWER_VERSION}
   gating [--days 90] [--apply] [--json]      does memory help, per lesson class, model and harness?
   gating set CLASS MODEL HARNESS pilot|on|index_only|off [--presentation full|index] [--holdout 0.15]
   export-rules [--target auto|claude|claude-md|agents|cursor] [--project NAME] [--write] [--dir PATH]
+  intent "REQUEST" [--project NAME] [--files a,b] [--refine] [--json]   a task brief from your history; pipe it into any agent
   check [--project NAME] [--dir PATH] [--apply]   find lessons about files that no longer exist
   forget SESSION_KEY --yes
   install-shell [--shell zsh|bash]
@@ -542,6 +555,8 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
       return cmdGating(a);
     case 'check':
       return cmdCheck(a);
+    case 'intent':
+      return cmdIntent(a);
     case 'export-rules':
       return cmdExportRules(a);
     case 'forget':

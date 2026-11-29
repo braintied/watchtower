@@ -29,6 +29,11 @@ const fake: BrainApi = {
   async profiles() { return []; },
   async evidence(id) { return { lesson: { id, title: 'TypeError: boom', stale_at: null }, sightings: [{ status: 'resolved', session_key: 'codex:x', source: 'codex', model: 'gpt-5.5', git_head: 'abc1234', seen_at: '2026-11-20T00:00:00Z' }] }; },
   async markStale() { return { marked: 0 }; },
+  async intent(i) {
+    const { buildIntentPack, renderIntent } = await import('../src/brain/intent.js');
+    const pack = buildIntentPack({ instruction: i.instruction, project: i.project ?? null, files: [], lessons: [], prior: [], sessions: [] });
+    return { pack, markdown: renderIntent(pack) };
+  },
   async setProfile(p) { return { ...p, presentation: p.presentation ?? 'full', holdout: p.holdout ?? 0.15 } as never; },
   async gatingReport(days) { return { days, rows: [], decisions: [], profiles: [] }; },
   async digest(project, days) {
@@ -54,7 +59,7 @@ test('MCP server lists the tools and answers recall with lesson ids', async () =
   await rpc(handler, 1, 'initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 't', version: '1' } });
   const list = await rpc(handler, 2, 'tools/list', {});
   const names = (list.result.tools as Array<{ name: string; annotations?: { readOnlyHint?: boolean } }>).map((t) => t.name).sort();
-  assert.deepEqual(names, ['digest', 'get_session', 'lesson_evidence', 'recall', 'record_lesson', 'search_history', 'stats', 'update_lesson']);
+  assert.deepEqual(names, ['digest', 'expand_intent', 'get_session', 'lesson_evidence', 'recall', 'record_lesson', 'search_history', 'stats', 'update_lesson']);
   const recallTool = list.result.tools.find((t: { name: string }) => t.name === 'recall');
   assert.equal(recallTool.annotations.readOnlyHint, true);
 
@@ -76,4 +81,11 @@ test('MCP search_history filters by category', async () => {
   assert.match(text, /What if lessons could vote/);
   const bad = await rpc(handler, 3, 'tools/call', { name: 'search_history', arguments: { category: 'gossip' } });
   assert.ok(bad.error !== undefined || bad.result?.isError === true);
+});
+
+test('MCP expand_intent returns a brief', async () => {
+  const handler = createMcpHandler(() => createWatchtowerMcpServer(fake, { defaultProject: 'repo' }));
+  await rpc(handler, 1, 'initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 't', version: '1' } });
+  const call = await rpc(handler, 2, 'tools/call', { name: 'expand_intent', arguments: { instruction: 'Fix the flaky login test' } });
+  assert.match(call.result.content[0].text as string, /## Task brief from Watchtower for `repo`/);
 });
