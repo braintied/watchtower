@@ -334,4 +334,22 @@ CODE=$(curl -s -o /dev/null -w '%{http_code}' "${AUTH[@]}" -X POST "$B/api/propo
 post /api/consolidate "$(jq -n -c --arg p "$CP" '{project: $p}')" | jq -e '.proposals | length == 0' >/dev/null || fail "re-proposed after applying"
 pass "consolidation: proposed without changing anything, applied by a person, evidence moved, recurrences follow the merge"
 
+# ─── skills: only verified, repeated procedures; generated files retire ──────
+if [ -f "$ROOT/dist/cli.mjs" ]; then
+  SKP="$P-skill"
+  for i in 1 2 3; do
+    post /webhooks/session "$(jq -n -c --arg p "$SKP" --arg i "$i" '{session_key: ("claude:" + $p + "-" + $i), source: "claude_code", project_slug: $p, metadata: {raw_content: "[tool:Bash] npm run build\n[tool_error:Bash] Error: Cannot find module zod-skilltest\n    at /r/src/index.ts:1:1\n[tool:Bash] npm i zod-skilltest@4\n[tool:Bash] npm run build\n[assistant] Builds now."}}')" >/dev/null
+  done
+  SKD=$(mktemp -d); mkdir -p "$SKD/.agents/skills/my-own-skill" && echo "# mine" > "$SKD/.agents/skills/my-own-skill/SKILL.md"
+  node "$ROOT/dist/cli.mjs" export-skills --project "$SKP" --write --dir "$SKD" | grep -q "watchtower-npm-run-build/SKILL.md" || fail "export-skills --write"
+  F="$SKD/.agents/skills/watchtower-npm-run-build/SKILL.md"
+  grep -q "^name: watchtower-npm-run-build$" "$F" && grep -q 'Verified in 3 past sessions' "$F" && grep -q '1. `npm i zod-skilltest@4`' "$F" || fail "skill content: $(cat "$F")"
+  SID=$(get "/api/lessons?project=$SKP" | jq -r '[.lessons[] | select(.kind == "error")][0].id')
+  curl -sS -f "${AUTH[@]}" -X PATCH "$B/api/lessons/$SID" -H 'Content-Type: application/json' -d '{"status":"dismissed"}' >/dev/null
+  node "$ROOT/dist/cli.mjs" export-skills --project "$SKP" --write --dir "$SKD" | grep -q "removed" || fail "generated skill not retired"
+  [ ! -e "$F" ] && [ -f "$SKD/.agents/skills/my-own-skill/SKILL.md" ] || fail "retirement removed the wrong thing"
+  rm -rf "$SKD"
+  pass "skills: a fix verified in 3 sessions becomes a compact SKILL.md; dismissing it retires the generated skill; hand-written skills untouched"
+fi
+
 echo "all integration tests passed ($P)"

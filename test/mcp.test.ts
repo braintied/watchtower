@@ -30,6 +30,7 @@ const fake: BrainApi = {
   async evidence(id) { return { lesson: { id, title: 'TypeError: boom', stale_at: null }, sightings: [{ status: 'resolved', session_key: 'codex:x', source: 'codex', model: 'gpt-5.5', git_head: 'abc1234', seen_at: '2026-11-20T00:00:00Z' }] }; },
   async markStale() { return { marked: 0 }; },
   async proposeConsolidation() { return []; },
+  async skills() { return []; },
   async proposals() { return []; },
   async decideProposal(id) { return { id, status: 'rejected' }; },
   async intent(i) {

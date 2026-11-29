@@ -15,6 +15,7 @@ import { renderBrief, renderBriefDetailed, similar, type LastSession, type Recal
 import { briefBudget, decide, lessonClass, planGate, LESSON_CLASSES, type Decision, type InjectionRecord, type Profile, type ReportRow } from './gating.js';
 import { buildIntentPack, renderIntent, type IntentPack } from './intent.js';
 import { proposeMerges, type ConsolidationLesson } from './consolidate.js';
+import { buildSkills, type Skill } from './skills.js';
 import { getLlm } from '../providers/llm.js';
 import type { LessonCandidate } from './extract.js';
 import { fingerprintText } from './fingerprint.js';
@@ -113,6 +114,7 @@ export interface BrainApi {
   profiles(): Promise<Profile[]>;
   evidence(id: string): Promise<LessonEvidence>;
   proposeConsolidation(project: string | null): Promise<ProposalRow[]>;
+  skills(project: string | null): Promise<Skill[]>;
   proposals(status: string, project?: string | null): Promise<ProposalRow[]>;
   decideProposal(id: string, decision: 'apply' | 'reject'): Promise<{ id: string; status: string; kept?: string }>;
   intent(input: IntentInput): Promise<{ pack: IntentPack; markdown: string }>;
@@ -326,6 +328,11 @@ export const brain: BrainApi = {
       ).catch(() => undefined);
     }
     return { pack, markdown: renderIntent(pack) };
+  },
+
+  async skills(project) {
+    const res = await this.recall({ project, limit: 100, include_sessions: false });
+    return buildSkills(res.lessons);
   },
 
   async proposeConsolidation(project) {

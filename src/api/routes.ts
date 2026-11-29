@@ -126,6 +126,14 @@ export function brainRoutes(): Hono {
 
   // Consolidation is proposed by anyone with the token and decided by a person.
   // There is no MCP tool for it.
+  api.get('/skills', async (c) => {
+    try {
+      return c.json({ skills: await brain.skills(param(c, 'project')) });
+    } catch (err) {
+      return fail(c, err);
+    }
+  });
+
   api.post('/consolidate', async (c) => {
     const body = (await readJson(c)) as { project?: string | null } | undefined;
     try {

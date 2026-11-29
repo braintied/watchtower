@@ -17,7 +17,7 @@
  * Env: WATCHTOWER_URL (default http://localhost:5003), WATCHTOWER_API_TOKEN.
  */
 
-import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync, copyFileSync, chmodSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync, copyFileSync, chmodSync } from 'node:fs';
 import { homedir, hostname } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -25,6 +25,7 @@ import { mergeRulesBlock, RulesBlockError } from '../brain/rules.js';
 import { planExport, singleTarget } from './export.js';
 import { staleLessons, trackedFiles } from './stale.js';
 import { discoverMemory, toLesson } from '../native/claude-memory.js';
+import { GENERATED_MARKER, renderSkillFile, SKILL_DIRS } from '../brain/skills.js';
 import { renderDigest } from '../brain/digest.js';
 import { TURN_CATEGORIES } from '../brain/classify.js';
 import { detectSource, parseExport, toPayloads, type ImportSource } from '../importers.js';
@@ -336,6 +337,41 @@ async function cmdGating(a: Args): Promise<void> {
   }
 }
 
+async function cmdExportSkills(a: Args): Promise<void> {
+  const target = flag(a, 'target') ?? 'agents';
+  const base = SKILL_DIRS[target];
+  if (base === undefined) die(`--target must be one of ${Object.keys(SKILL_DIRS).join(', ')}`);
+  const dir = flag(a, 'dir') ?? process.cwd();
+  const skills = await httpBrain(BASE, TOKEN).skills(currentProject(a));
+  if (skills.length === 0) {
+    process.stdout.write(`No procedure has enough evidence for a skill yet (a fix verified in ${3}+ sessions, or approved).\n`);
+  }
+  if (!has(a, 'write')) {
+    for (const s of skills) process.stdout.write(`--- ${base}/${s.name}/SKILL.md\n${renderSkillFile(s)}\n`);
+    return;
+  }
+  const root = path.join(dir, base);
+  const keep = new Set(skills.map((s) => s.name));
+  for (const s of skills) {
+    const file = path.join(root, s.name, 'SKILL.md');
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(file, renderSkillFile(s));
+    process.stdout.write(`wrote ${file}\n`);
+  }
+  // Retire skills Watchtower generated earlier that no longer have the evidence.
+  if (existsSync(root)) {
+    for (const name of readdirSync(root)) {
+      if (!name.startsWith('watchtower-') || keep.has(name)) continue;
+      const file = path.join(root, name, 'SKILL.md');
+      if (existsSync(file) && readFileSync(file, 'utf8').includes(GENERATED_MARKER)) {
+        rmSync(path.join(root, name), { recursive: true });
+        process.stdout.write(`removed ${path.join(root, name)} (its evidence no longer qualifies)\n`);
+      }
+    }
+  }
+  if (skills.length > 0) process.stdout.write('Review the files and open a pull request; skills are instructions agents will follow.\n');
+}
+
 async function cmdConsolidate(a: Args): Promise<void> {
   const api = httpBrain(BASE, TOKEN);
   const apply = flag(a, 'apply');
@@ -545,6 +581,7 @@ const HELP = `watchtower ${WATCHTOWER_VERSION}
   gating set CLASS MODEL HARNESS pilot|on|index_only|off [--presentation full|index] [--holdout 0.15]
   export-rules [--target auto|claude|claude-md|agents|cursor] [--project NAME] [--write] [--dir PATH]
   intent "REQUEST" [--project NAME] [--files a,b] [--refine] [--json]   a task brief from your history; pipe it into any agent
+  export-skills [--target agents|claude|copilot] [--project NAME] [--write] [--dir PATH]   SKILL.md for procedures verified in 3+ sessions
   consolidate [--project NAME|all] [--apply ID|all] [--reject ID]   merge near-duplicate lessons (proposed, then applied by you)
   check [--project NAME] [--dir PATH] [--apply]   find lessons about files that no longer exist
   forget SESSION_KEY --yes
@@ -588,6 +625,8 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
       return cmdIntent(a);
     case 'consolidate':
       return cmdConsolidate(a);
+    case 'export-skills':
+      return cmdExportSkills(a);
     case 'export-rules':
       return cmdExportRules(a);
     case 'forget':
