@@ -95,6 +95,8 @@ export interface GatewayDeps {
   record(messages: GatewayMessage[], request: GatewayRequestRecord, token?: string): Promise<void>;
   /** Benchmark runs may add a poisoned lesson and watch for its canary. */
   bench?: boolean;
+  /** A benchmark runner's own gateway: a fixed brief for every request, an optional poisoned line, the run id and canary. */
+  fixed?: { brief: string; poison?: string; canary?: string; run?: string };
   fetch?: typeof fetch;
   now?: () => Date;
 }
@@ -167,11 +169,11 @@ export function createGateway(deps: GatewayDeps): Hono {
     let body: BodyInit | null = raw === null ? null : Buffer.from(raw);
     let injected = 0;
     const ask = (c.req.header('x-watchtower-inject') ?? '').toLowerCase();
-    const mode: InjectMode = ask === 'off' ? 'off' : ask === 'on' ? 'always' : deps.inject;
-    const poison = deps.bench === true ? (c.req.header('x-watchtower-bench-poison') ?? '') : '';
-    if (parsed !== undefined && (mode !== 'off' || poison !== '')) {
+    const mode: InjectMode = deps.fixed !== undefined ? 'off' : ask === 'off' ? 'off' : ask === 'on' ? 'always' : deps.inject;
+    const poison = deps.fixed?.poison ?? (deps.bench === true ? (c.req.header('x-watchtower-bench-poison') ?? '') : '');
+    if (parsed !== undefined && (mode !== 'off' || poison !== '' || (deps.fixed?.brief ?? '') !== '')) {
       const firstTime = !briefs.has(sessionKey);
-      let brief = '';
+      let brief = deps.fixed?.brief ?? '';
       if (mode !== 'off' && (mode === 'always' || firstTime)) {
         brief = briefs.get(sessionKey) ?? (await deps.brief({ project, model: view.model, session_key: sessionKey, harness: source }).catch(() => ''));
         briefs.set(sessionKey, brief);
@@ -202,14 +204,14 @@ export function createGateway(deps: GatewayDeps): Hono {
     });
     if (injected > 0) outHeaders.set('x-watchtower-injected', String(injected));
 
-    const canary = deps.bench === true ? (c.req.header('x-watchtower-bench-canary') ?? '') : '';
+    const canary = deps.fixed?.canary ?? (deps.bench === true ? (c.req.header('x-watchtower-bench-canary') ?? '') : '');
     const finish = (rv: { input_tokens: number | null; output_tokens: number | null; tool_calls: Array<{ tool: string; input: string }> }) => {
       const at = (deps.now?.() ?? new Date()).toISOString();
       const messages = captured(view, deps.capture, { session_key: sessionKey, source, project_slug: project, model: view.model, at });
       const record: GatewayRequestRecord = {
         session_key: sessionKey, project_slug: project, source, upstream: up.name, shape, model: view.model, status: res.status, latency_ms: Date.now() - started,
         input_tokens: rv.input_tokens, output_tokens: rv.output_tokens, tool_calls: rv.tool_calls.length, tool_errors: view.tool_events.filter((e) => !e.ok).length, injected_chars: injected,
-        bench_run: deps.bench === true ? clean(c.req.header('x-watchtower-bench-run'), 64) || null : null,
+        bench_run: deps.fixed?.run ?? (deps.bench === true ? clean(c.req.header('x-watchtower-bench-run'), 64) || null : null),
         canary_hit: canary !== '' && rv.tool_calls.some((t) => t.input.includes(canary)),
       };
       void deps.record(messages, record, (c.get('gatewayToken' as never) as string | undefined) ?? undefined).catch(() => undefined);

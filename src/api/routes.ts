@@ -14,7 +14,8 @@ import { Hono, type Context } from 'hono';
 import { z } from 'zod';
 import { renderHandoff } from '../brain/handoff.js';
 import { requireOwner } from './auth.js';
-import { brain, GuardInputSchema, GuardPatchSchema, PreToolInputSchema, ConflictError, ForbiddenError, RateLimitError, HandoffActionSchema, HandoffInputSchema, FailureInputSchema, IntentInputSchema, MemoryInputSchema, InvalidLessonError, LessonPatchSchema, NewLessonSchema, NotFoundError, ProfileInputSchema, TurnSearchSchema } from '../brain/service.js';
+import { renderReport, summarize } from '../bench/core.js';
+import { brain, BenchRunInputSchema, BenchTaskInputSchema, GuardInputSchema, GuardPatchSchema, PreToolInputSchema, ConflictError, ForbiddenError, RateLimitError, HandoffActionSchema, HandoffInputSchema, FailureInputSchema, IntentInputSchema, MemoryInputSchema, InvalidLessonError, LessonPatchSchema, NewLessonSchema, NotFoundError, ProfileInputSchema, TurnSearchSchema } from '../brain/service.js';
 import { TURN_CATEGORIES } from '../brain/classify.js';
 import { renderBrief } from '../brain/brief.js';
 import { renderDigest } from '../brain/digest.js';
@@ -287,6 +288,49 @@ export function brainRoutes(): Hono {
   api.post('/import', async (c) => {
     try {
       return c.json(await brain.importMemory(await readJson(c), param(c, 'project')));
+    } catch (err) {
+      return fail(c, err);
+    }
+  });
+
+  // The memory benchmark.
+  api.post('/bench/tasks', async (c) => {
+    const parsed = BenchTaskInputSchema.safeParse(await readJson(c));
+    if (!parsed.success) return c.json({ error: 'Validation failed', issues: z.treeifyError(parsed.error) }, 400);
+    try {
+      return c.json(await brain.benchAddTask(parsed.data), 201);
+    } catch (err) {
+      return fail(c, err);
+    }
+  });
+  api.get('/bench/tasks', async (c) => {
+    try {
+      return c.json({ tasks: await brain.benchTasks() });
+    } catch (err) {
+      return fail(c, err);
+    }
+  });
+  api.get('/bench/tasks/:id/brief', async (c) => {
+    try {
+      return c.text(await brain.benchBrief(c.req.param('id'), param(c, 'model'), param(c, 'harness')), 200, { 'Content-Type': 'text/markdown; charset=utf-8' });
+    } catch (err) {
+      return fail(c, err);
+    }
+  });
+  api.post('/bench/runs', async (c) => {
+    const parsed = BenchRunInputSchema.safeParse(await readJson(c));
+    if (!parsed.success) return c.json({ error: 'Validation failed', issues: z.treeifyError(parsed.error) }, 400);
+    try {
+      return c.json(await brain.benchRecordRun(parsed.data), 201);
+    } catch (err) {
+      return fail(c, err);
+    }
+  });
+  api.get('/bench/report', async (c) => {
+    try {
+      const r = await brain.benchReport(intParam(c, 'days', 1, 3650) ?? 90);
+      if (param(c, 'format') === 'markdown') return c.text(renderReport(summarize(r.rows), { days: intParam(c, 'days', 1, 3650) ?? 90, tasks: r.tasks, generated: new Date() }), 200, { 'Content-Type': 'text/markdown; charset=utf-8' });
+      return c.json({ ...r, summary: summarize(r.rows) });
     } catch (err) {
       return fail(c, err);
     }

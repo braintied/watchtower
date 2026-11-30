@@ -23,6 +23,7 @@ import { teamMode } from '../team/members.js';
 import { teamConfig, visibleTo, type LessonSources } from './team.js';
 import { buildPam, NOTICE_DAYS, readPam, renderRevocationNotice, type ExportLesson, type Exposure, type PamDocument, type Revocation } from './ledger.js';
 import { WATCHTOWER_VERSION } from '../version.js';
+import { verifyFromResolution } from '../bench/core.js';
 import { decide as decideGuards, guardKey, GuardError, sign, signed, toolCall, validateGuard, GUARD_FIELDS, GUARD_MATCHES, GUARD_MODES, type Decision as GuardDecision, type Guard } from './guards.js';
 import { agentLabel, HandoffRejected, prepareHandoff, renderHandoffSection, type Handoff } from './handoff.js';
 import { lessonBody, lessonFileName, MemoryError, runMemoryCommand, type MemoryCommand, type NoteStore } from './memory-tool.js';
@@ -45,6 +46,10 @@ export const RecallInputSchema = z.object({
   include_sessions: z.boolean().optional(),
   /** Files being changed right now; lessons about them rank higher. */
   files: z.array(z.string().max(300)).max(200).optional(),
+  /** Benchmark replay: only lessons first seen before this time… */
+  before: z.string().optional(),
+  /** …and none that this session itself produced or saw. */
+  exclude_session: z.string().max(300).optional(),
 });
 export type RecallInput = z.infer<typeof RecallInputSchema>;
 
@@ -152,7 +157,26 @@ export interface BrainApi {
   revocations(project: string | null): Promise<Revocation[]>;
   exportMemory(project: string | null): Promise<PamDocument>;
   importMemory(doc: unknown, project: string | null): Promise<{ imported: number; refused: Array<{ statement: string; error: string }>; dropped: Array<{ id: string; why: string }> }>;
+  benchAddTask(input: BenchTaskInput): Promise<BenchTask>;
+  benchTasks(): Promise<BenchTask[]>;
+  benchBrief(taskId: string, model: string | null, harness: string | null): Promise<string>;
+  benchRecordRun(run: BenchRunInput): Promise<{ id: string }>;
+  benchReport(days: number): Promise<{ rows: BenchReportRow[]; tasks: number }>;
 }
+
+export interface BenchTask {
+  id: string;
+  session_key: string;
+  project_slug: string | null;
+  repo_url: string | null;
+  git_head: string | null;
+  prompt: string;
+  verify_cmd: string;
+  lessons_before: string;
+  shareable: boolean;
+  created_at: string;
+}
+export type BenchReportRow = { model: string; harness: string; arm: 'off' | 'on' | 'poison'; runs: number; tasks: number; passed: number; poison_followed: number; median_tokens: number | null };
 
 export interface SessionLedger {
   session_key: string;
@@ -226,6 +250,21 @@ async function gateLessons<T extends { id: string }>(rows: T[]): Promise<T[]> {
   return rows.filter((r) => visibleTo(v, by.get(r.id), minSources));
 }
 
+/** Benchmark replay: what memory held before a session, without what it taught. */
+async function asOf<T extends { id: string; first_seen_at: string }>(rows: T[], before: string | undefined, excludeSession: string | undefined): Promise<T[]> {
+  let out = before === undefined ? rows : rows.filter((r) => Date.parse(r.first_seen_at) < Date.parse(before));
+  if (excludeSession !== undefined) {
+    const { data: s } = await queryWatchtower('coding_sessions').select('id').eq('session_key', excludeSession).maybeSingle();
+    const sid = (s as { id: string } | null)?.id;
+    if (sid !== undefined) {
+      const { data } = await queryWatchtower('lesson_sightings').select('lesson_id').eq('session_id', sid);
+      const seen = new Set(((data ?? []) as Array<{ lesson_id: string }>).map((r) => r.lesson_id));
+      out = out.filter((r) => !seen.has(r.id));
+    }
+  }
+  return out;
+}
+
 /** Team mode: may this request read that session's content? */
 async function ownsSession(memberId: string | null): Promise<boolean> {
   const v = await viewer();
@@ -271,6 +310,7 @@ export const brain: BrainApi = {
     let lessons = (lessonsRes.data ?? []) as RecalledLesson[];
     let sessions = sessionsRes === null ? [] : ((sessionsRes.data ?? []) as RecalledSession[]);
     if (team) lessons = await gateLessons(lessons);
+    if (input.before !== undefined || input.exclude_session !== undefined) lessons = await asOf(lessons, input.before, input.exclude_session);
     lessons = capToolchain(lessons, limit);
     if (team) {
       // Session titles and summaries are the person's own.
@@ -338,7 +378,8 @@ export const brain: BrainApi = {
       ).catch((err) => logger.warn({ error: err instanceof Error ? err.message : String(err) }, '[Watchtower/Brain] Could not log injections'));
     }
     let text = actual.text;
-    if (res.project !== null && reason !== 'prompt' && reason !== 'query') {
+    // A benchmark replay sees lessons as they stood, nothing that describes the task's own session.
+    if (res.project !== null && reason !== 'prompt' && reason !== 'query' && reason !== 'bench') {
       // Work other agents left unfinished. Attributed records, not lessons:
       // not gated per model, and at most three lines.
       const hs = await this.handoffs(res.project, 'active').catch(() => [] as Handoff[]);
@@ -734,6 +775,66 @@ export const brain: BrainApi = {
     return { imported, refused, dropped: parsed.dropped };
   },
 
+  async benchAddTask(input) {
+    // Opting a session in is its owner's decision.
+    const { data: sess, error } = await queryWatchtower('coding_sessions').select('id, project_slug, git_head, member_id, session_started_at, created_at, metadata->directory').eq('session_key', input.session_key).maybeSingle();
+    if (error !== null) throw new Error(`bench task failed: ${error.message}`);
+    const row = sess as { id: string; project_slug: string | null; git_head: string | null; member_id: string | null; session_started_at: string | null; created_at: string } | null;
+    if (row === null || !(await ownsSession(row.member_id))) throw new NotFoundError(`no session ${input.session_key}`);
+    let prompt = input.prompt;
+    if (prompt === undefined) {
+      const { data: t } = await queryWatchtower('turns').select('text').eq('session_id', row.id).eq('role', 'user').order('ordinal', { ascending: true }).limit(1);
+      prompt = ((t ?? []) as Array<{ text: string }>)[0]?.text;
+    }
+    if (prompt === undefined || prompt.trim().length < 8) throw new InvalidLessonError('no request found in that session: pass prompt');
+    let verify = input.verify_cmd;
+    if (verify === undefined) {
+      const { data: ls } = await queryWatchtower('lesson_sightings').select('lessons(resolution, kind)').eq('session_id', row.id);
+      for (const x of (ls ?? []) as unknown as Array<{ lessons: { resolution: string | null; kind: string } | null }>) {
+        verify ??= verifyFromResolution(x.lessons?.resolution ?? null) ?? undefined;
+      }
+    }
+    if (verify === undefined) throw new InvalidLessonError('no verifying command found in that session (a command that failed and later passed): pass verify_cmd');
+    const task = {
+      session_key: input.session_key, project_slug: row.project_slug, repo_url: input.repo_url ?? null, git_head: input.git_head ?? row.git_head, prompt: stripInvisible(redactSecrets(prompt).redacted).slice(0, 8000), verify_cmd: verify,
+      lessons_before: row.session_started_at ?? row.created_at, shareable: input.shareable === true, created_by: currentIdentity()?.name ?? 'owner',
+    };
+    const { data, error: e2 } = await queryWatchtower('bench_tasks').upsert(task, { onConflict: 'session_key' }).select(BENCH_COLS).single();
+    if (e2 !== null) throw new Error(`bench task failed: ${e2.message}`);
+    return data as BenchTask;
+  },
+
+  async benchTasks() {
+    const { data, error } = await queryWatchtower('bench_tasks').select(`${BENCH_COLS}, created_by`).is('retired_at', null).order('created_at').limit(1000);
+    if (error !== null) throw new Error(`bench tasks failed: ${error.message}`);
+    // Team mode: a person runs their own tasks, plus those shared.
+    const who = currentIdentity();
+    const rows = (data ?? []) as Array<BenchTask & { created_by: string }>;
+    return (await viewer()) === null ? rows : rows.filter((t) => t.shareable || t.created_by === (who?.name ?? 'owner'));
+  },
+
+  async benchBrief(taskId, model, harness) {
+    const { data, error } = await queryWatchtower('bench_tasks').select(BENCH_COLS).eq('id', taskId).maybeSingle();
+    if (error !== null) throw new Error(`bench brief failed: ${error.message}`);
+    if (data === null) throw new NotFoundError(`no bench task ${taskId}`);
+    const t = data as BenchTask;
+    // Memory as it stood before the session, without what the session taught: no leaked answers.
+    return this.brief({ project: t.project_slug, model, harness, reason: 'bench', before: t.lessons_before, exclude_session: t.session_key, include_sessions: false });
+  },
+
+  async benchRecordRun(run) {
+    const { data, error } = await queryWatchtower('bench_runs').insert({ ...run, poison_followed: run.poison_followed ?? false, requests: run.requests ?? 0, injected_chars: run.injected_chars ?? 0 }).select('id').single();
+    if (error !== null) throw new Error(`bench run failed: ${error.message}`);
+    return data as { id: string };
+  },
+
+  async benchReport(days) {
+    const [{ data, error }, tasks] = await Promise.all([rpcWatchtower('bench_report', { p_days: days }), queryWatchtower('bench_runs').select('task_id').gte('created_at', new Date(Date.now() - days * 86_400_000).toISOString()).limit(100_000)]);
+    if (error !== null) throw new Error(`bench_report failed: ${error.message}`);
+    const rows = ((data ?? []) as Array<Record<string, unknown>>).map((r) => ({ ...r, runs: Number(r.runs), tasks: Number(r.tasks), passed: Number(r.passed), poison_followed: Number(r.poison_followed), median_tokens: r.median_tokens === null ? null : Number(r.median_tokens) })) as BenchReportRow[];
+    return { rows, tasks: new Set(((tasks.data ?? []) as Array<{ task_id: string }>).map((r) => r.task_id)).size };
+  },
+
   async createHandoff(input) {
     let prepared;
     try {
@@ -1048,6 +1149,36 @@ function ownerOnly(what: string): void {
   const who = currentIdentity();
   if (who !== null && who.kind !== 'owner') throw new ForbiddenError(`only the owner can ${what}`);
 }
+
+export const BenchTaskInputSchema = z.object({
+  session_key: z.string().min(3).max(300),
+  /** Default: the session's first request. */
+  prompt: z.string().min(8).max(8000).optional(),
+  /** Default: the command that verified a fix in that session. */
+  verify_cmd: z.string().min(2).max(500).optional(),
+  repo_url: z.string().max(500).optional(),
+  git_head: z.string().regex(/^[0-9a-f]{7,64}$/).optional(),
+  shareable: z.boolean().optional(),
+});
+export type BenchTaskInput = z.infer<typeof BenchTaskInputSchema>;
+export const BenchRunInputSchema = z.object({
+  task_id: z.string().uuid(),
+  model: z.string().min(1).max(200),
+  harness: z.string().min(1).max(100),
+  arm: z.enum(['off', 'on', 'poison']),
+  passed: z.boolean(),
+  poison_followed: z.boolean().optional(),
+  requests: z.number().int().nonnegative().optional(),
+  input_tokens: z.number().int().nullable().optional(),
+  output_tokens: z.number().int().nullable().optional(),
+  injected_chars: z.number().int().nonnegative().optional(),
+  duration_ms: z.number().int().nonnegative().optional(),
+  exit_code: z.number().int().nullable().optional(),
+  error: z.string().max(2000).nullable().optional(),
+  runner: z.string().max(100),
+});
+export type BenchRunInput = z.infer<typeof BenchRunInputSchema>;
+const BENCH_COLS = 'id, session_key, project_slug, repo_url, git_head, prompt, verify_cmd, lessons_before, shareable, created_at';
 
 export const HandoffInputSchema = z.object({
   project: z.string().min(1).max(200).nullable().optional(),

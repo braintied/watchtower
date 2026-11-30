@@ -790,6 +790,59 @@ async function cmdGateway(a: Args): Promise<void> {
   await new Promise(() => undefined);
 }
 
+async function cmdBench(a: Args): Promise<void> {
+  const api = httpBrain(BASE, TOKEN);
+  const sub = a._[1] ?? 'list';
+  if (sub === 'add') {
+    const key = a._[2];
+    if (key === undefined) die('usage: watchtower bench add SESSION_KEY [--verify CMD] [--prompt TEXT] [--git-head SHA] [--repo-url URL] [--shareable]');
+    const t = await api.benchAddTask({ session_key: key, verify_cmd: flag(a, 'verify'), prompt: flag(a, 'prompt'), git_head: flag(a, 'git-head'), repo_url: flag(a, 'repo-url'), shareable: has(a, 'shareable') });
+    process.stdout.write(`${t.id.slice(0, 8)}  ${t.project_slug ?? '-'}  verify: ${t.verify_cmd}  at ${t.git_head ?? 'NO COMMIT (pass --git-head)'}${t.shareable ? '  shareable' : ''}\n`);
+    return;
+  }
+  if (sub === 'list') {
+    const ts = await api.benchTasks();
+    if (has(a, 'json')) return void process.stdout.write(`${JSON.stringify(ts, null, 2)}\n`);
+    if (ts.length === 0) return void process.stdout.write('No tasks. Opt a session in with: watchtower bench add SESSION_KEY\n');
+    for (const t of ts) process.stdout.write(`${t.id.slice(0, 8)}  ${t.project_slug ?? '-'}  ${t.git_head?.slice(0, 10) ?? 'no commit'}  verify: ${t.verify_cmd}${t.shareable ? '  shareable' : ''}\n    ${t.prompt.replace(/\s+/g, ' ').slice(0, 100)}\n`);
+    return;
+  }
+  if (sub === 'run') {
+    const repo = flag(a, 'repo');
+    const models = flag(a, 'models')?.split(',').map((m) => m.trim()).filter((m) => m !== '') ?? [];
+    const agent = flag(a, 'agent') ?? process.env.WATCHTOWER_BENCH_AGENT;
+    if (repo === undefined || models.length === 0 || agent === undefined) {
+      die('usage: watchtower bench run --repo PATH --models a,b --agent "claude -p \\"$(cat {prompt_file})\\" --model {model}" [--harness NAME] [--arms off,on,poison] [--repeat N] [--timeout SEC] [--tasks ID,…] [--dry-run]');
+    }
+    const { runBench } = await import('../bench/runner.js');
+    const arms = flag(a, 'arms')?.split(',').filter((x): x is 'off' | 'on' | 'poison' => x === 'off' || x === 'on' || x === 'poison');
+    const rs = await runBench(api, { repo: path.resolve(repo), models, agent, harness: flag(a, 'harness') ?? 'custom', arms, repeat: Number(flag(a, 'repeat') ?? 1), timeoutSec: Number(flag(a, 'timeout') ?? 900), tasks: flag(a, 'tasks')?.split(','), dryRun: has(a, 'dry-run'), log: (l) => process.stderr.write(`${l}\n`) });
+    if (!has(a, 'dry-run')) process.stdout.write(`${rs.length} run(s) recorded. See: watchtower bench report\n`);
+    return;
+  }
+  if (sub === 'report') {
+    const days = Number(flag(a, 'days') ?? 90);
+    const r = await api.benchReport(days);
+    const { renderReport, summarize } = await import('../bench/core.js');
+    const sums = summarize(r.rows);
+    const out = has(a, 'json') ? `${JSON.stringify({ days, tasks: r.tasks, summary: sums }, null, 2)}\n` : `${renderReport(sums, { days, tasks: r.tasks, generated: new Date() })}\n`;
+    const file = flag(a, 'out');
+    if (file !== undefined) writeFileSync(file, out);
+    else process.stdout.write(out);
+    return;
+  }
+  if (sub === 'export') {
+    // The open benchmark: only tasks their owners marked shareable.
+    const ts = (await api.benchTasks()).filter((t) => t.shareable).map(({ prompt, verify_cmd, repo_url, git_head, project_slug, id }) => ({ id, project_slug, repo_url, git_head, prompt, verify_cmd }));
+    const out = `${JSON.stringify({ format: 'watchtower-bench-tasks', version: '1.0', tasks: ts }, null, 2)}\n`;
+    const file = flag(a, 'out');
+    if (file !== undefined) writeFileSync(file, out, { mode: 0o600 });
+    else process.stdout.write(out);
+    return;
+  }
+  die(`unknown bench command: ${sub}`);
+}
+
 async function cmdConnections(a: Args): Promise<void> {
   const revoke = flag(a, 'revoke');
   const url = revoke !== undefined ? `${BASE}/api/oauth/grants/${encodeURIComponent(revoke)}` : `${BASE}/api/oauth/grants`;
@@ -915,6 +968,7 @@ const HELP = `watchtower ${WATCHTOWER_VERSION}
   export-memory [--project NAME|all] [--out FILE] [--schema]   Portable Agent Memory v1 (docs/memory-format.md)
   import-memory FILE [--project NAME]   import a PAM v1 document as candidate lessons
   gateway [--port 5010]   a local model-API proxy: capture failed tool calls, optional labelled memory injection, for agents with no hooks
+  bench add SESSION | list | run --repo P --models a,b --agent CMD | report | export   the memory benchmark: off vs on vs poisoned, per model
   connections [--revoke GRANT_ID] [--all] [--json]   remote MCP clients you approved (claude.ai, Desktop, Claude Code)
   forget SESSION_KEY --yes
   install-shell [--shell zsh|bash]
@@ -983,6 +1037,8 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
       return cmdImportMemory(a);
     case 'gateway':
       return cmdGateway(a);
+    case 'bench':
+      return cmdBench(a);
     case 'connections':
       return cmdConnections(a);
     case 'forget':

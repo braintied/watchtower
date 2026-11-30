@@ -10,7 +10,7 @@
 
 import type { RecalledLesson, RecalledSession } from '../brain/brief.js';
 import type { FailureMode } from '../brain/failure.js';
-import type { BrainApi, FailureInput, GuardInput, GuardPatch, HandoffAction, HandoffInput, PreToolInput, IntentInput, LessonEvidence, LogEntry, MemoryInput, SessionLedger, ProposalRow, LessonPatch, NewLesson, ProfileInput, RecallInput, TurnHit, TurnSearch } from '../brain/service.js';
+import type { BrainApi, FailureInput, GuardInput, GuardPatch, HandoffAction, HandoffInput, PreToolInput, IntentInput, LessonEvidence, LogEntry, MemoryInput, SessionLedger, BenchTask, BenchTaskInput, BenchRunInput, BenchReportRow, ProposalRow, LessonPatch, NewLesson, ProfileInput, RecallInput, TurnHit, TurnSearch } from '../brain/service.js';
 import type { IntentPack } from '../brain/intent.js';
 import type { Handoff } from '../brain/handoff.js';
 import type { Exposure, PamDocument, Revocation } from '../brain/ledger.js';
@@ -71,6 +71,11 @@ export function httpBrain(baseUrl = process.env.WATCHTOWER_URL ?? DEFAULT_WATCHT
     proposeConsolidation: (project: string | null) => call<{ proposals: ProposalRow[] }>('POST', '/api/consolidate', { project }).then((r) => r.proposals),
     proposals: (status: string) => call<{ proposals: ProposalRow[] }>('GET', `/api/proposals${qs({ status })}`).then((r) => r.proposals),
     decideProposal: (id: string, decision: 'apply' | 'reject') => call<{ id: string; status: string; kept?: string }>('POST', `/api/proposals/${encodeURIComponent(id)}/${decision}`, {}),
+    benchAddTask: (i: BenchTaskInput) => call<BenchTask>('POST', '/api/bench/tasks', i),
+    benchTasks: async () => (await call<{ tasks: BenchTask[] }>('GET', '/api/bench/tasks')).tasks,
+    benchBrief: (id: string, model: string | null, harness: string | null) => call<string>('GET', `/api/bench/tasks/${encodeURIComponent(id)}/brief${qs({ model, harness })}`, undefined, true),
+    benchRecordRun: (r: BenchRunInput) => call<{ id: string }>('POST', '/api/bench/runs', r),
+    benchReport: (days: number) => call<{ rows: BenchReportRow[]; tasks: number }>('GET', `/api/bench/report?days=${days}`),
     exposure: (id: string) => call<{ lesson: { id: string; title: string; status: string }; exposure: Exposure; revocations: Revocation[] }>('GET', `/api/lessons/${encodeURIComponent(id)}/exposure`),
     sessionLedger: (key: string) => call<SessionLedger>('GET', `/api/ledger/sessions/${encodeURIComponent(key)}`),
     revoke: (id: string, reason: string) => call<{ revocation: Revocation; exposure: Exposure }>('POST', `/api/lessons/${encodeURIComponent(id)}/revoke`, { reason }),

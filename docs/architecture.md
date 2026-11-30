@@ -65,6 +65,7 @@ Fly.io) live in [README.md](../README.md). Agents:
 | An imported record that changed in transit is dropped | `readPam` in `src/brain/ledger.ts` (content_sha256) |
 | The gateway never stores a client's API key, and reaches only configured hosts | `createGateway` in `src/gateway/app.ts` (headers forwarded, not recorded; fixed upstream map; path checks) |
 | Gateway injection is never silent | `wrapBlock` and the `X-Watchtower-Injected` header in `src/gateway/` |
+| A benchmark's memory-on arm cannot see the task's own answer | `benchBrief` (lessons first seen before the session, minus those it saw) and the `bench` brief reason |
 | Memory-tool paths stay under `/memories` | `safePath` in `src/brain/memory-tool.ts` |
 | Secrets are stripped before storage | `src/lib/redact.ts`, on ingest and on every lesson write |
 | A web page cannot write lessons | `rejectCrossOrigin` in `src/api/auth.ts` |

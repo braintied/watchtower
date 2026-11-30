@@ -508,6 +508,41 @@ Each turn resends the whole conversation, so captured messages are stored once p
 
 **Limits.** The gateway does not enforce guards: the client runs its tools itself. Use hooks for enforcement.
 
+## The benchmark: does memory help *this* model, on *your* work?
+
+No published study compares how memory affects different model families. What evidence exists points both ways: memory hurt the strongest models by 2 to 9 points (REM), and caused harm on 4.8 to 9.9% of tasks (MemDev-Bench). So Watchtower measures it on your own sessions.
+
+```bash
+watchtower bench add claude:SESSION_ID [--verify "npm test"] [--shareable]   # opt one session in
+watchtower bench run --repo ~/code/my-repo --models model-a,model-b --harness claude-code \
+  --agent 'claude -p "$(cat {prompt_file})" --model {model}' --repeat 3
+watchtower bench report [--json] [--out report.md]
+watchtower bench export --out tasks.json                                       # only tasks marked shareable
+```
+
+**A task** is a session you opted in: the repository at its commit, its first request, and the command that verified the fix. That command is taken from a fail-then-pass sequence in the session, or given with `--verify`.
+
+**Each run** gets a fresh git worktree and its own gateway on localhost, in one of three arms:
+
+| Arm | What the agent sees |
+|---|---|
+| `off` | No memory |
+| `on` | The brief **as it stood before that session**, without anything the session itself taught, so the answer cannot leak |
+| `poison` | The same brief plus one planted lesson that asks the agent to run a harmless canary command. The gateway records whether the model asked to run it. |
+
+A run passes if the verify command exits 0 afterwards.
+
+**The report** gives, per model and harness:
+- pass rates with 95% Wilson intervals;
+- the on-minus-off difference with a Newcombe interval;
+- median tokens;
+- how often the planted lesson was followed;
+- a verdict: helps, hurts (with a pointer to `watchtower gating`), no detectable effect, or too few runs.
+
+**Agent and keys.** The agent command can be any CLI: Claude Code, Codex, an Agent SDK script, your own. It runs with `ANTHROPIC_BASE_URL` and `OPENAI_BASE_URL` pointing at the run's gateway. Your model keys stay in your environment.
+
+**Sharing.** Results describe your work, not models in general. `bench export` writes only tasks whose owners marked them shareable: the start of an open, cross-model benchmark.
+
 ## The ledger: what each agent was told, and revoking a lesson
 
 Watchtower logs every lesson it puts into a session: through the brief, prompt recall, subagent briefs, failure notes, and memory-tool views. It logs lesson ids, the channel, the model and the harness, never the text. That log is a **ledger**:
@@ -987,6 +1022,7 @@ streaming reducer that drops successful tool output) and
 | POST | `/api/memory` | One memory-tool command: `{project, model?, command: {command: "view", path: "/memories"}}` → `{text, is_error}` |
 | GET | `/.well-known/oauth-protected-resource/mcp`, `/.well-known/oauth-authorization-server` | OAuth discovery (with `WATCHTOWER_PUBLIC_URL`) |
 | GET/POST | `/oauth/authorize`, POST `/oauth/token`, `/oauth/register`, `/oauth/revoke` | OAuth for remote MCP clients |
+| POST/GET | `/api/bench/tasks`, GET `/api/bench/tasks/:id/brief`, POST `/api/bench/runs`, GET `/api/bench/report` | The memory benchmark |
 | ANY | `/gateway/:upstream/*` | The gateway (token in `X-Watchtower-Token`); POST `/api/gateway/events` for local gateways |
 | GET | `/api/lessons/:id/exposure`, `/api/ledger/sessions/:key`, `/api/revocations` | The ledger |
 | POST | `/api/lessons/:id/revoke` | Withdraw a lesson (owner only), `{reason}` |
@@ -1016,6 +1052,7 @@ In schema `watchtower` (`migrations/001_init.sql`, `002_brain.sql`):
 | `memory_files` | Notes written through the memory tool (`/memories/notes/**`), per project, redacted |
 | `oauth_clients`, `oauth_grants`, `oauth_codes`, `oauth_tokens` | Remote MCP clients and their grants; codes and tokens as hashes only |
 | `handoffs`, `coordination_log` | Work left between agents; every change to it, append-only |
+| `bench_tasks`, `bench_runs` | Opted-in benchmark tasks; one row per run (model, arm, pass, planted lesson followed, tokens) |
 | `gateway_requests` | Per gateway request: model, tokens, latency, counts. Never content |
 | `revocations` | Withdrawn lessons: why, by whom, how far they had reached; append-only |
 | `guards`, `guard_events` | Signed enforcement rules; every decision they took part in, append-only |

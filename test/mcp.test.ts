@@ -41,6 +41,21 @@ const fake: BrainApi = {
   },
   async setProfile(p) { return { ...p, presentation: p.presentation ?? 'full', holdout: p.holdout ?? 0.15 } as never; },
   async gatingReport(days) { return { days, rows: [], decisions: [], profiles: [] }; },
+  async benchAddTask() {
+    throw new Error('not in this fake');
+  },
+  async benchTasks() {
+    return [];
+  },
+  async benchBrief() {
+    return '';
+  },
+  async benchRecordRun() {
+    return { id: 'x' };
+  },
+  async benchReport() {
+    return { rows: [], tasks: 0 };
+  },
   async exposure() {
     throw new Error('not in this fake');
   },
