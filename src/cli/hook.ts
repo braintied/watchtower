@@ -14,12 +14,13 @@
  *   tool-failure       PostToolUseFailure   AfterTool (err)  PostToolUse (error)
  *   subagent-start     SubagentStart        -                SubagentStart
  *   pre-compact        PreCompact           PreCompress      PreCompact
+ *   pre-tool           PreToolUse           BeforeTool       PreToolUse / preToolUse / beforeShellExecution
  *
  * Field names differ too; normalizeHookInput accepts the common variants.
  * It never fails the harness: any error prints nothing and exits 0.
  */
 
-export const HOOK_EVENTS = ['session-start', 'prompt', 'tool-failure', 'subagent-start', 'pre-compact'] as const;
+export const HOOK_EVENTS = ['session-start', 'prompt', 'tool-failure', 'subagent-start', 'pre-compact', 'pre-tool'] as const;
 export type HookEvent = (typeof HOOK_EVENTS)[number];
 
 export interface NormalizedHook {
@@ -28,6 +29,8 @@ export interface NormalizedHook {
   prompt: string | null;
   tool: string | null;
   tool_input: string | null;
+  /** The tool input as the harness sent it (an object, usually), for guards. */
+  tool_input_raw: unknown;
   error: string | null;
   model: string | null;
   agent_type: string | null;
@@ -63,6 +66,7 @@ export function normalizeHookInput(raw: unknown): NormalizedHook {
     cwd: first(o, 'cwd', 'workspaceRoot', 'workspace_root', 'workspace_roots.0', 'workspaceFolder', 'directory', 'project_dir'),
     prompt: first(o, 'prompt', 'user_prompt', 'userPrompt', 'input', 'message', 'text'),
     tool: first(o, 'tool_name', 'toolName', 'tool.name', 'name'),
+    tool_input_raw: o.tool_input ?? o.toolInput ?? o.arguments ?? o.args ?? (typeof o.command === 'string' ? { command: o.command } : null),
     tool_input: first(o, 'tool_input.command', 'toolInput.command', 'tool_input.cmd', 'tool_input.file_path', 'tool_input', 'toolInput', 'arguments'),
     error: error === null ? null : error.slice(0, 4000),
     model: first(o, 'model.id', 'model.name', 'model', 'model_id', 'modelId'),
@@ -77,7 +81,21 @@ const CLAUDE_EVENT: Record<HookEvent, string> = {
   'tool-failure': 'PostToolUseFailure',
   'subagent-start': 'SubagentStart',
   'pre-compact': 'PreCompact',
+  'pre-tool': 'PreToolUse',
 };
+
+/**
+ * A guard's decision, for the harness. Claude Code's PreToolUse takes
+ * permissionDecision "deny" or "ask" with a reason. In text mode a deny is
+ * the common convention: the reason on stderr and exit code 2 (the caller
+ * exits); an ask cannot be expressed, so it is printed and allowed.
+ * An allow prints nothing: Watchtower never pre-approves a tool call.
+ */
+export function formatGuardOutput(decision: 'allow' | 'ask' | 'deny', reason: string | null, format: 'claude' | 'text'): { stdout: string; stderr: string; exit: number } {
+  if (decision === 'allow' || reason === null) return { stdout: '', stderr: '', exit: 0 };
+  if (format === 'text') return decision === 'deny' ? { stdout: '', stderr: `${reason}\n`, exit: 2 } : { stdout: `${reason}\n`, stderr: '', exit: 0 };
+  return { stdout: `${JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: decision, permissionDecisionReason: reason } })}\n`, stderr: '', exit: 0 };
+}
 
 /** Shape the context for the harness: Claude-style JSON, or plain text. */
 export function formatHookOutput(event: HookEvent, context: string, format: 'claude' | 'text'): string {

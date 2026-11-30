@@ -26,7 +26,7 @@ import { planExport, singleTarget } from './export.js';
 import { staleLessons, trackedFiles } from './stale.js';
 import { discoverMemory, toLesson } from '../native/claude-memory.js';
 import { GENERATED_MARKER, renderSkillFile, SKILL_DIRS } from '../brain/skills.js';
-import { formatHookOutput, HOOK_EVENTS, normalizeHookInput, PRE_COMPACT_NOTE, type HookEvent } from './hook.js';
+import { formatGuardOutput, formatHookOutput, HOOK_EVENTS, normalizeHookInput, PRE_COMPACT_NOTE, type HookEvent } from './hook.js';
 import { renderDigest } from '../brain/digest.js';
 import { renderHandoff, shortId } from '../brain/handoff.js';
 import { TURN_CATEGORIES } from '../brain/classify.js';
@@ -386,6 +386,20 @@ async function cmdHook(a: Args): Promise<void> {
       context = await withTimeout(api.brief({ project, query: h.prompt.slice(0, 2000), reason: 'prompt', limit: 5, max_chars: 2500, session_key: sessionKey, model: h.model, harness: source }));
     } else if (event === 'subagent-start') {
       context = await withTimeout(api.brief({ project, reason: 'subagent', limit: 6, max_chars: 2500, session_key: sessionKey, model: h.model, harness: source, agent_type: h.agent_type }));
+    } else if (event === 'pre-tool') {
+      if (h.tool === null) return;
+      const bypass = process.env.WATCHTOWER_GUARDS === 'off';
+      // A guard must answer fast or not at all: fail open.
+      const t = Number(process.env.WATCHTOWER_GUARD_TIMEOUT ?? 1.5) * 1000;
+      const d = await Promise.race([
+        api.preTool({ project, session_key: sessionKey, tool: h.tool, input: h.tool_input_raw ?? h.tool_input, model: h.model, harness: source, bypass }),
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error('timeout')), t)),
+      ]);
+      const out = formatGuardOutput(bypass ? 'allow' : d.decision, d.reason, format);
+      if (out.stdout !== '') process.stdout.write(out.stdout);
+      if (out.stderr !== '') process.stderr.write(out.stderr);
+      if (out.exit !== 0) process.exitCode = out.exit;
+      return;
     } else if (event === 'tool-failure') {
       if (h.error === null) return;
       const r = await withTimeout(api.toolFailure({ project, session_key: sessionKey, model: h.model, harness: source, tool: h.tool, input: h.tool_input, error: h.error }));
@@ -644,6 +658,73 @@ async function cmdMembers(a: Args): Promise<void> {
   for (const m of r.members) process.stdout.write(`${m.id}  ${m.name}  since ${m.created_at.slice(0, 10)}  last used ${m.last_used_at?.slice(0, 16).replace('T', ' ') ?? 'never'}${m.revoked_at !== null ? '  (revoked)' : ''}\n`);
 }
 
+async function cmdGuards(a: Args): Promise<void> {
+  const api = httpBrain(BASE, TOKEN);
+  const sub = a._[1] ?? 'list';
+  const sid = (g: { id: string }) => `g${g.id.replace(/-/g, '').slice(0, 8)}`;
+  const resolve = async (ref: string | undefined): Promise<string> => {
+    if (ref === undefined) die(`usage: watchtower guards ${sub} ID`);
+    const v = ref.replace(/^\[?wt:/, '').replace(/\]$/, '').replace(/^g(?=[0-9a-f]{8}$)/, '');
+    if (/^[0-9a-f-]{36}$/.test(v)) return v;
+    const hit = (await api.guards(null)).filter((g) => g.id.replace(/-/g, '').startsWith(v));
+    if (hit.length !== 1) die(hit.length === 0 ? `no guard ${ref}` : `${ref} is ambiguous`);
+    return hit[0]!.id;
+  };
+  if (sub === 'list') {
+    const gs = await api.guards(flag(a, 'project') ?? null);
+    if (has(a, 'json')) return void process.stdout.write(`${JSON.stringify(gs, null, 2)}\n`);
+    if (gs.length === 0) return void process.stdout.write('No guards.\n');
+    for (const g of gs) process.stdout.write(`${sid(g)}  ${g.disabled_at !== null ? 'disabled' : g.mode.padEnd(8)} ${g.tool} ${g.field} ${g.match} ${JSON.stringify(g.pattern)}${g.project_slug !== null ? ` (${g.project_slug})` : ''}${g.verified ? '' : '  UNSIGNED: logged, not enforced'}\n    ${g.reason}\n`);
+    return;
+  }
+  if (sub === 'add') {
+    const pattern = flag(a, 'prefix') ?? flag(a, 'glob') ?? flag(a, 'contains') ?? flag(a, 'regex');
+    const match = flag(a, 'prefix') !== undefined ? 'prefix' : flag(a, 'glob') !== undefined ? 'glob' : flag(a, 'contains') !== undefined ? 'contains' : 'regex';
+    const reason = flag(a, 'reason');
+    if (pattern === undefined || reason === undefined) die('usage: watchtower guards add --tool Bash (--prefix "npm publish" | --glob … | --contains … | --regex …) --reason "why" [--field command|path|any] [--project P] [--mode observe|ask|deny] [--lesson ID]');
+    const g = await api.createGuard({ tool: flag(a, 'tool') ?? 'Bash', field: (flag(a, 'field') ?? (flag(a, 'glob') !== undefined && (flag(a, 'tool') ?? '').match(/edit|write/i) ? 'path' : 'command')) as 'command', match: match as 'prefix', pattern, reason, mode: (flag(a, 'mode') ?? 'observe') as 'observe', project: flag(a, 'project') ?? null, lesson_id: flag(a, 'lesson') ?? null });
+    process.stdout.write(`${sid(g)}  ${g.mode}${g.mode === 'observe' ? ': it logs what it would block. When its hits look right: watchtower guards mode ' + sid(g) + ' ask|deny' : ''}\n`);
+    return;
+  }
+  if (sub === 'mode') {
+    const id = await resolve(a._[2]);
+    const mode = a._[3];
+    if (mode !== 'observe' && mode !== 'ask' && mode !== 'deny') die('usage: watchtower guards mode ID observe|ask|deny');
+    const g = await api.updateGuard(id, { mode });
+    return void process.stdout.write(`${sid(g)} is now ${g.mode}\n`);
+  }
+  if (sub === 'disable' || sub === 'enable') {
+    const g = await api.updateGuard(await resolve(a._[2]), { disabled: sub === 'disable' });
+    return void process.stdout.write(`${sid(g)} ${g.disabled_at !== null ? 'disabled' : 'enabled'}\n`);
+  }
+  if (sub === 'report') {
+    const days = Number(flag(a, 'days') ?? 30);
+    const [rows, gs] = await Promise.all([api.guardReport(days), api.guards(null)]);
+    if (has(a, 'json')) return void process.stdout.write(`${JSON.stringify(rows, null, 2)}\n`);
+    if (rows.length === 0) return void process.stdout.write(`No guard fired in the last ${days} days.\n`);
+    for (const g of gs) {
+      const mine = rows.filter((r) => r.guard_id === g.id);
+      if (mine.length === 0) continue;
+      process.stdout.write(`${sid(g)}  ${g.mode}  ${g.tool} ${JSON.stringify(g.pattern)}: ${mine.map((r) => `${r.effect} ${r.n} (${r.sessions} sessions)`).join(', ')}\n`);
+    }
+    return;
+  }
+  if (sub === 'test') {
+    const tool = flag(a, 'tool') ?? 'Bash';
+    const value = a._.slice(2).join(' ');
+    if (value === '') die('usage: watchtower guards test [--tool Bash] "the command or path"   (logs nothing)');
+    const { decide, guardKey, toolCall } = await import('../brain/guards.js');
+    const gs = await api.guards(flag(a, 'project') ?? null);
+    const input = /edit|write|read/i.test(tool) ? { file_path: value } : { command: value };
+    // Signatures are checked on the server; here every guard is shown as if signed.
+    const d = decide(gs.map((g) => ({ ...g, signature: null })), toolCall(tool, input), { key: guardKey({ WATCHTOWER_GUARD_KEY: 'x'.repeat(32) }), project: flag(a, 'project') ?? currentProject(a) });
+    const matched = gs.filter((g) => d.hits.some((h) => h.guard_id === g.id));
+    process.stdout.write(matched.length === 0 ? 'No guard matches.\n' : matched.map((g) => `${sid(g)}  ${g.mode}: ${g.reason}`).join('\n') + '\n');
+    return;
+  }
+  die(`unknown guards command: ${sub}`);
+}
+
 async function cmdConnections(a: Args): Promise<void> {
   const revoke = flag(a, 'revoke');
   const url = revoke !== undefined ? `${BASE}/api/oauth/grants/${encodeURIComponent(revoke)}` : `${BASE}/api/oauth/grants`;
@@ -763,6 +844,7 @@ const HELP = `watchtower ${WATCHTOWER_VERSION}
   handoff [list|show ID|create|claim ID|release ID|done ID|cancel ID|note ID|log] [--project NAME] [--title T --summary S --next "a;b" --to AGENT] [--text T]   work left between agents
   store create|publish|ingest --store memstore_… [--project P] [--force] [--dry-run]   sync with a Managed Agents memory store (needs ANTHROPIC_API_KEY)
   members [list|add NAME|revoke ID]   team members, one token each (owner only)
+  guards [list|add|mode ID observe|ask|deny|disable ID|enable ID|report|test \"cmd\"]   enforcement: owner-approved, signed rules a PreToolUse hook applies
   connections [--revoke GRANT_ID] [--all] [--json]   remote MCP clients you approved (claude.ai, Desktop, Claude Code)
   forget SESSION_KEY --yes
   install-shell [--shell zsh|bash]
@@ -818,6 +900,9 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
       return cmdStore(a);
     case 'members':
       return cmdMembers(a);
+    case 'guards':
+    case 'guard':
+      return cmdGuards(a);
     case 'connections':
       return cmdConnections(a);
     case 'forget':

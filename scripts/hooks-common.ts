@@ -27,6 +27,7 @@ export const HOOK_FILES = [
   'subagent-brief.sh',
   'pre-compact.sh',
   'tool-failure.sh',
+  'pre-tool.sh',
   'lib/http.sh',
   'lib/project-slug.sh',
   'lib/refuse-hosted.sh',
@@ -36,7 +37,7 @@ export const HOOK_FILES = [
 ];
 
 export interface Registration {
-  event: 'Stop' | 'SessionStart' | 'UserPromptSubmit' | 'SubagentStart' | 'PreCompact' | 'PostToolUseFailure';
+  event: 'Stop' | 'SessionStart' | 'UserPromptSubmit' | 'SubagentStart' | 'PreCompact' | 'PostToolUseFailure' | 'PreToolUse';
   script: string;
   timeout: number;
   optIn?: boolean;
@@ -48,6 +49,7 @@ export const REGISTRATIONS: Registration[] = [
   { event: 'SubagentStart', script: 'subagent-brief.sh', timeout: 8 },
   { event: 'PreCompact', script: 'pre-compact.sh', timeout: 5 },
   { event: 'PostToolUseFailure', script: 'tool-failure.sh', timeout: 5 },
+  { event: 'PreToolUse', script: 'pre-tool.sh', timeout: 3 },
   { event: 'UserPromptSubmit', script: 'prompt-recall.sh', timeout: 5, optIn: true },
 ];
 

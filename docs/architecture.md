@@ -59,6 +59,8 @@ Fly.io) live in [README.md](../README.md). Agents:
 | Two agents cannot claim the same handoff | `watchtower.transition_handoff` (row lock, one state change and its log entry per call) |
 | A teammate's lesson reaches you only on approval or two people's evidence | `gateLessons` in `src/brain/service.ts`, `visibleTo` in `src/brain/team.ts`, view `watchtower.lesson_sources` |
 | One person's sessions and turns are not readable by another | `viewer_owns` in `migrations/011_team.sql`, `ownsSession` in `src/brain/service.ts`, the webhook's ownership check |
+| A guard blocks only if the owner made it and nobody edited it since | `signed` and `decide` in `src/brain/guards.ts`; the key is never stored |
+| A slow or absent server never blocks a tool call | `hooks/pre-tool.sh` and `watchtower hook pre-tool` fail open |
 | Memory-tool paths stay under `/memories` | `safePath` in `src/brain/memory-tool.ts` |
 | Secrets are stripped before storage | `src/lib/redact.ts`, on ingest and on every lesson write |
 | A web page cannot write lessons | `rejectCrossOrigin` in `src/api/auth.ts` |

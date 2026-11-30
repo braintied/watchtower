@@ -91,3 +91,12 @@ test('digest renders the week', () => {
 test('a bare file name and its fuller path are one file', () => {
   assert.deepEqual(filesIn('auth.spec.ts failed', 'at /r/tests/auth.spec.ts:1'), ['tests/auth.spec.ts']);
 });
+
+test('toolchain lessons get at most a quarter of a recall page (minimum 2)', async () => {
+  const { capToolchain } = await import('../src/brain/brief.js');
+  const rows = [...Array.from({ length: 20 }, (_, i) => ({ id: `t${i}`, scope: 'toolchain' })), { id: 'p1', scope: 'project' }, { id: 'p2', scope: 'project' }];
+  const out = capToolchain(rows, 12);
+  assert.deepEqual(out.map((r) => r.id), ['t0', 't1', 't2', 'p1', 'p2']);
+  assert.equal(capToolchain(rows, 4).filter((r) => r.scope === 'toolchain').length, 2);
+  assert.equal(capToolchain([{ id: 'p', scope: 'project' }], 12).length, 1);
+});

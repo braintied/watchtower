@@ -11,7 +11,7 @@ import { queryWatchtower, rpcWatchtower } from '../lib/db.js';
 import { logger } from '../lib/logger.js';
 import { redactSecrets } from '../lib/redact.js';
 import { getEmbedder, toPgVector } from '../providers/embed.js';
-import { renderBrief, renderBriefDetailed, similar, type LastSession, type RecalledLesson, type RecalledSession } from './brief.js';
+import { capToolchain, renderBrief, renderBriefDetailed, similar, type LastSession, type RecalledLesson, type RecalledSession } from './brief.js';
 import { briefBudget, decide, lessonClass, planGate, LESSON_CLASSES, type Decision, type InjectionRecord, type Profile, type ReportRow } from './gating.js';
 import { buildIntentPack, renderIntent, type IntentPack } from './intent.js';
 import { proposeMerges, type ConsolidationLesson } from './consolidate.js';
@@ -21,6 +21,7 @@ import { getLlm } from '../providers/llm.js';
 import { currentIdentity, viewerKey } from '../lib/identity.js';
 import { teamMode } from '../team/members.js';
 import { teamConfig, visibleTo, type LessonSources } from './team.js';
+import { decide as decideGuards, guardKey, GuardError, sign, signed, toolCall, validateGuard, GUARD_FIELDS, GUARD_MATCHES, GUARD_MODES, type Decision as GuardDecision, type Guard } from './guards.js';
 import { agentLabel, HandoffRejected, prepareHandoff, renderHandoffSection, type Handoff } from './handoff.js';
 import { lessonBody, lessonFileName, MemoryError, runMemoryCommand, type MemoryCommand, type NoteStore } from './memory-tool.js';
 import type { LessonCandidate } from './extract.js';
@@ -138,6 +139,11 @@ export interface BrainApi {
   handoff(id: string): Promise<{ handoff: Handoff; log: LogEntry[] }>;
   transitionHandoff(id: string, input: HandoffAction): Promise<Handoff>;
   coordination(project: string | null, limit: number): Promise<LogEntry[]>;
+  guards(project?: string | null): Promise<Array<Guard & { verified: boolean }>>;
+  createGuard(input: GuardInput): Promise<Guard>;
+  updateGuard(id: string, patch: GuardPatch): Promise<Guard>;
+  preTool(input: PreToolInput): Promise<GuardDecision>;
+  guardReport(days: number): Promise<Array<{ guard_id: string; effect: string; n: number; sessions: number; last_at: string }>>;
 }
 
 async function embedQuery(text: string | null | undefined): Promise<{ vector: string; model: string } | null> {
@@ -228,8 +234,8 @@ export const brain: BrainApi = {
       p_tsquery: tsquery,
       p_query_embedding: emb?.vector ?? null,
       p_embedding_model: emb?.model ?? null,
-      // The team gate drops some; ask for more so the page stays full.
-      p_limit: team ? Math.min(limit * 3, 100) : limit,
+      // Ask for more than the page: the team gate and the toolchain cap drop some.
+      p_limit: Math.min(limit * 3, 100),
       p_include_global: true,
       p_include_resolved: input.include_resolved ?? true,
       p_files: input.files !== undefined && input.files.length > 0 ? normalizeFiles(input.files) : null,
@@ -250,8 +256,9 @@ export const brain: BrainApi = {
     if (sessionsRes !== null && sessionsRes.error !== null) throw new Error(`recall_sessions failed: ${sessionsRes.error.message}`);
     let lessons = (lessonsRes.data ?? []) as RecalledLesson[];
     let sessions = sessionsRes === null ? [] : ((sessionsRes.data ?? []) as RecalledSession[]);
+    if (team) lessons = await gateLessons(lessons);
+    lessons = capToolchain(lessons, limit);
     if (team) {
-      lessons = (await gateLessons(lessons)).slice(0, limit);
       // Session titles and summaries are the person's own.
       if (sessions.length > 0) {
         const { data } = await queryWatchtower('coding_sessions').select('session_key, member_id').in('session_key', sessions.map((x) => x.session_key));
@@ -530,6 +537,78 @@ export const brain: BrainApi = {
     return { days, rows, decisions: decide(rows), profiles: await loadProfiles(true) };
   },
 
+  async guards(project) {
+    let q = queryWatchtower('guards').select(`${GUARD_COLS}, created_at, updated_at, created_by`).order('created_at', { ascending: false }).limit(500);
+    if (project !== undefined && project !== null) q = q.or(`project_slug.eq.${project},project_slug.is.null`);
+    const { data, error } = await q;
+    if (error !== null) throw new Error(`guards failed: ${error.message}`);
+    const key = guardKey();
+    return ((data ?? []) as Guard[]).map((g) => ({ ...g, verified: signed(key, g) }));
+  },
+
+  async createGuard(raw) {
+    ownerOnly('create guards');
+    const input = GuardInputSchema.parse(raw);
+    try {
+      validateGuard(input);
+    } catch (e) {
+      if (e instanceof GuardError) throw new InvalidLessonError(e.message);
+      throw e;
+    }
+    const key = guardKey();
+    if (key === null && input.mode !== 'observe') throw new InvalidLessonError('enforcing guards are signed: set WATCHTOWER_API_TOKEN (or WATCHTOWER_GUARD_KEY) on the server first');
+    const row = { project_slug: input.project ?? null, tool: input.tool, field: input.field, match: input.match, pattern: input.pattern, mode: input.mode, reason: stripInvisible(input.reason).trim(), lesson_id: input.lesson_id ?? null, created_by: currentIdentity()?.name ?? 'owner' };
+    const { data, error } = await queryWatchtower('guards').insert(row).select(GUARD_COLS).single();
+    if (error !== null) throw new Error(`create guard failed: ${error.message}`);
+    let g = data as Guard;
+    if (key !== null) {
+      const sig = sign(key, g);
+      const { data: d2, error: e2 } = await queryWatchtower('guards').update({ signature: sig }).eq('id', g.id).select(GUARD_COLS).single();
+      if (e2 !== null) throw new Error(`sign guard failed: ${e2.message}`);
+      g = d2 as Guard;
+    }
+    guardCache = null;
+    return g;
+  },
+
+  async updateGuard(id, patch) {
+    ownerOnly('change guards');
+    const { data: cur, error } = await queryWatchtower('guards').select(GUARD_COLS).eq('id', id).maybeSingle();
+    if (error !== null) throw new Error(`read guard failed: ${error.message}`);
+    if (cur === null) throw new NotFoundError(`no guard ${id}`);
+    const next = { ...(cur as Guard), ...(patch.mode !== undefined ? { mode: patch.mode } : {}), ...(patch.reason !== undefined ? { reason: stripInvisible(patch.reason).trim() } : {}) };
+    const key = guardKey();
+    if (key === null && next.mode !== 'observe') throw new InvalidLessonError('enforcing guards are signed: set WATCHTOWER_API_TOKEN (or WATCHTOWER_GUARD_KEY) on the server first');
+    const update: Record<string, unknown> = { mode: next.mode, reason: next.reason, signature: key === null ? null : sign(key, next) };
+    if (patch.disabled !== undefined) update.disabled_at = patch.disabled ? new Date().toISOString() : null;
+    const { data, error: e2 } = await queryWatchtower('guards').update(update).eq('id', id).select(GUARD_COLS).single();
+    if (e2 !== null) throw new Error(`update guard failed: ${e2.message}`);
+    guardCache = null;
+    return data as Guard;
+  },
+
+  async preTool(input) {
+    const project = input.project ?? null;
+    const call = toolCall(input.tool, input.input);
+    const d = decideGuards(await liveGuards(), call, { key: guardKey(), project, bypass: input.bypass === true, enforce: process.env.WATCHTOWER_GUARDS !== 'observe' });
+    if (d.hits.length > 0) {
+      // Only calls a guard matched are logged; everything else leaves no trace.
+      const who = currentIdentity();
+      const excerpt = stripInvisible(redactSecrets(call.command ?? call.path ?? call.raw).redacted).slice(0, 300);
+      const rows = d.hits.map((h) => ({ guard_id: h.guard_id, effect: h.effect, decision: d.decision, session_key: input.session_key ?? null, project_slug: project, tool: input.tool.slice(0, 200), input_excerpt: excerpt, model: input.model ?? null, harness: input.harness ?? null, member_id: who?.kind === 'member' && who.member_id !== 'anonymous' ? who.member_id : null }));
+      const { error } = await queryWatchtower('guard_events').insert(rows);
+      if (error !== null) logger.warn({ error: error.message }, '[Watchtower/Guards] Could not log a guard decision');
+    }
+    return d;
+  },
+
+  async guardReport(days) {
+    ownerOnly('read the guard report');
+    const { data, error } = await rpcWatchtower('guard_report', { p_days: days });
+    if (error !== null) throw new Error(`guard_report failed: ${error.message}`);
+    return (data ?? []) as Array<{ guard_id: string; effect: string; n: number; sessions: number; last_at: string }>;
+  },
+
   async createHandoff(input) {
     let prepared;
     try {
@@ -803,6 +882,47 @@ export const FailureInputSchema = z.object({
   error: z.string().min(1).max(20000),
 });
 export type FailureInput = z.infer<typeof FailureInputSchema>;
+
+export const GuardInputSchema = z.object({
+  project: z.string().min(1).max(200).nullable().optional(),
+  tool: z.string().min(1).max(80),
+  field: z.enum(GUARD_FIELDS).default('command'),
+  match: z.enum(GUARD_MATCHES).default('prefix'),
+  pattern: z.string().min(2).max(200),
+  reason: z.string().min(8).max(500),
+  /** New guards observe unless told otherwise. */
+  mode: z.enum(GUARD_MODES).default('observe'),
+  lesson_id: z.string().uuid().nullable().optional(),
+});
+export type GuardInput = z.input<typeof GuardInputSchema>;
+export const GuardPatchSchema = z.object({ mode: z.enum(GUARD_MODES).optional(), disabled: z.boolean().optional(), reason: z.string().min(8).max(500).optional() });
+export type GuardPatch = z.infer<typeof GuardPatchSchema>;
+export const PreToolInputSchema = z.object({
+  project: z.string().min(1).max(200).nullable().optional(),
+  session_key: z.string().max(300).nullable().optional(),
+  tool: z.string().min(1).max(200),
+  input: z.unknown(),
+  model: z.string().max(200).nullable().optional(),
+  harness: z.string().max(100).nullable().optional(),
+  /** The human turned guards off for this call (WATCHTOWER_GUARDS=off): allowed, and logged. */
+  bypass: z.boolean().optional(),
+});
+export type PreToolInput = z.infer<typeof PreToolInputSchema>;
+
+const GUARD_COLS = 'id, project_slug, tool, field, match, pattern, mode, reason, lesson_id, signature, disabled_at';
+let guardCache: { at: number; rows: Guard[] } | null = null;
+async function liveGuards(): Promise<Guard[]> {
+  if (guardCache !== null && Date.now() - guardCache.at < 15_000) return guardCache.rows;
+  const { data, error } = await queryWatchtower('guards').select(GUARD_COLS).is('disabled_at', null).limit(500);
+  if (error !== null) throw new Error(`guards failed: ${error.message}`);
+  guardCache = { at: Date.now(), rows: (data ?? []) as Guard[] };
+  return guardCache.rows;
+}
+
+function ownerOnly(what: string): void {
+  const who = currentIdentity();
+  if (who !== null && who.kind !== 'owner') throw new ForbiddenError(`only the owner can ${what}`);
+}
 
 export const HandoffInputSchema = z.object({
   project: z.string().min(1).max(200).nullable().optional(),

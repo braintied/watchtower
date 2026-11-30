@@ -299,3 +299,23 @@ export function renderBriefDetailed(allLessons: Array<RecalledLesson & { present
 export function renderBrief(allLessons: Array<RecalledLesson & { presentation?: 'full' | 'index' }>, sessions: RecalledSession[], opts: BriefOptions): string {
   return renderBriefDetailed(allLessons, sessions, opts).text;
 }
+
+/**
+ * Toolchain lessons (the same error in 3+ other projects) are useful, but
+ * they accumulate across every project and would crowd out this
+ * project's own lessons. They get at most a quarter of the page.
+ */
+export function capToolchain<T extends { scope?: string }>(rows: T[], limit: number): T[] {
+  const cap = Math.max(2, Math.ceil(limit / 4));
+  const out: T[] = [];
+  let tool = 0;
+  for (const r of rows) {
+    if (out.length >= limit) break;
+    if (r.scope === 'toolchain') {
+      if (tool >= cap) continue;
+      tool++;
+    }
+    out.push(r);
+  }
+  return out;
+}

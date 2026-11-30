@@ -185,9 +185,9 @@ ZERR="[tool_error:Bash] Error: Cannot find module 'left-pad-$U'\n    at /repo/sr
 for n in 1 2 3; do
   post /webhooks/session "$(jq -n -c --arg p "$P-tc$n" --arg raw "$(printf '[tool:Bash] node src/index.js\n%b' "$ZERR")" '{session_key: ("claude:" + $p), source: "claude_code", project_slug: $p, metadata: {raw_content: $raw}}')" >/dev/null
 done
-TC=$(get "/api/recall?project=$P-fresh")
+TC=$(get "/api/recall?project=$P-fresh&q=left-pad-$U")
 printf '%s' "$TC" | jq -e --arg p "$P" '[.lessons[] | select(.scope == "toolchain" and .project_count == 3 and (.title | contains("left-pad-'"$U"'")))] | length == 1' >/dev/null || fail "toolchain lesson: $TC"
-get "/api/brief?project=$P-fresh" | grep -q "seen in 3+ projects" || fail "toolchain lesson not in a fresh project's brief"
+get "/api/brief?project=$P-fresh&q=left-pad-$U" | grep -q "seen in 3+ projects" || fail "toolchain lesson not in a fresh project's brief"
 get "/api/recall?project=$P-tc1" | jq -e --arg u "$U" '[.lessons[] | select(.scope == "toolchain" and (.title | contains($u)))] | length == 0' >/dev/null || fail "a project got its own error back as toolchain"
 pass "an error seen in 3 projects reaches a 4th project's brief, once, as toolchain knowledge"
 
@@ -579,6 +579,44 @@ if [ -n "${WATCHTOWER_OAUTH_URL:-}" ] && [ -n "${WATCHTOWER_OAUTH_SECRET:-}" ]; 
   [ "$(as "$TBOB" -s -o /dev/null -w '%{http_code}' "$TB/api/stats")" = 401 ] || fail "revoked member still works"
   cleanup_team; trap - EXIT
   pass "team scopes: private sessions, turns, digest and notes; lessons shared on two people's evidence or approval; owner-only approval; per-person limits; revocation"
+fi
+
+# Guards (enforcement), on the server with an owner token (so guards can be signed).
+if [ -n "${WATCHTOWER_OAUTH_URL:-}" ] && [ -n "${WATCHTOWER_OAUTH_SECRET:-}" ]; then
+  GB="$WATCHTOWER_OAUTH_URL"; GO=(-H "Authorization: Bearer $WATCHTOWER_OAUTH_SECRET" -H 'Content-Type: application/json')
+  GP="guard$(head -c 4000 /dev/urandom | tr -dc 'a-z' | head -c 8)"
+  pt() { curl -sS -f "${GO[@]}" -X POST "$GB/api/hook/pre-tool" -d "$(jq -n -c --arg p "$GP" --arg c "$1" --argjson b "${2:-false}" '{project: $p, session_key: ("claude:" + $p), tool: "Bash", input: {command: $c}, bypass: $b}')"; }
+  # The server without a token cannot sign: enforcing guards are refused there.
+  [ "$(curl -s -o /dev/null -w '%{http_code}' "${AUTH[@]}" -X POST "$B/api/guards" -H 'Content-Type: application/json' -d "$(jq -n -c --arg p "$GP" '{project: $p, tool: "Bash", pattern: "npm publish", reason: "Publishing is done by CI from tags.", mode: "deny"}')")" = 422 ] || fail "an unsigned enforcing guard was accepted"
+  GID=$(curl -sS -f "${GO[@]}" -X POST "$GB/api/guards" -d "$(jq -n -c --arg p "$GP" '{project: $p, tool: "Bash", match: "prefix", pattern: "npm publish", reason: "Publishing is done by CI from tags, never by hand."}')" | jq -r .id)
+  GS=$(printf '%s' "$GID" | tr -d '-' | head -c 8)
+  curl -sS -f "${GO[@]}" "$GB/api/guards?project=$GP" | jq -e --arg id "$GID" '[.guards[] | select(.id == $id)][0] | .mode == "observe" and .verified' >/dev/null || fail "new guard should observe, signed"
+  pt "cd pkg && npm publish --tag next" | jq -e '.decision == "allow" and .hits[0].effect == "observed"' >/dev/null || fail "observe mode"
+  pt "npm test" | jq -e '.decision == "allow" and (.hits | length == 0)' >/dev/null || fail "unrelated call"
+  [ "$(curl -s -o /dev/null -w '%{http_code}' "${GO[@]}" -X PATCH "$GB/api/guards/$GID" -d '{"mode":"deny"}' -H "Authorization: Bearer wtm_not_a_member")" = 401 ] || fail "guard change without the owner token"
+  curl -sS -f "${GO[@]}" -X PATCH "$GB/api/guards/$GID" -d '{"mode":"deny"}' >/dev/null
+  pt "npm publish" | jq -e --arg s "$GS" '.decision == "deny" and (.reason | startswith("Watchtower guard [wt:g" + $s + "]: Publishing is done by CI"))' >/dev/null || fail "deny"
+  pt "npm publish" true | jq -e '.decision == "allow" and .hits[0].effect == "bypassed"' >/dev/null || fail "bypass"
+  # Edited in the database directly: logged as unsigned, never enforced.
+  if [ -n "${DATABASE_URL:-}" ] && command -v psql >/dev/null; then
+    psql -X -q -w "$DATABASE_URL" -c "UPDATE watchtower.guards SET pattern = 'npm' WHERE id = '$GID'" >/dev/null
+    sleep 16   # the server caches guards for 15 s
+    pt "npm install" | jq -e '.decision == "allow" and .hits[0].effect == "unsigned"' >/dev/null || fail "a tampered guard was enforced"
+    curl -sS -f "${GO[@]}" "$GB/api/guards?project=$GP" | jq -e --arg id "$GID" '[.guards[] | select(.id == $id)][0].verified == false' >/dev/null || fail "tampered guard shown as verified"
+    psql -X -q -w "$DATABASE_URL" -c "UPDATE watchtower.guards SET pattern = 'npm publish' WHERE id = '$GID'" >/dev/null
+    curl -sS -f "${GO[@]}" -X PATCH "$GB/api/guards/$GID" -d '{"mode":"deny"}' >/dev/null   # re-sign
+    [ "$(psql -X -q -t -w "$DATABASE_URL" -c "SELECT count(*) FROM watchtower.guard_events WHERE session_key = 'claude:$GP'" | tr -d ' ')" -ge 4 ] || fail "guard events not logged"
+    psql -X -q -w "$DATABASE_URL" -c "UPDATE watchtower.guard_events SET effect = 'observed' WHERE session_key = 'claude:$GP'" >/dev/null 2>&1 && fail "guard_events is not append-only"
+  fi
+  curl -sS -f "${GO[@]}" "$GB/api/guards/report?days=1" | jq -e --arg id "$GID" '[.rows[] | select(.guard_id == $id) | .effect] | (index("blocked") != null) and (index("observed") != null) and (index("bypassed") != null)' >/dev/null || fail "guard report"
+  if [ -f "$ROOT/dist/cli.mjs" ]; then
+    WATCHTOWER_URL="$GB" WATCHTOWER_API_TOKEN="$WATCHTOWER_OAUTH_SECRET" node "$ROOT/dist/cli.mjs" guards test --project "$GP" "npm publish" | grep -q "g$GS  deny" || fail "watchtower guards test"
+    WATCHTOWER_URL="$GB" WATCHTOWER_API_TOKEN="$WATCHTOWER_OAUTH_SECRET" node "$ROOT/dist/cli.mjs" guards disable "g$GS" | grep -q disabled || fail "watchtower guards disable"
+  else
+    curl -sS -f "${GO[@]}" -X PATCH "$GB/api/guards/$GID" -d '{"disabled":true}' >/dev/null
+  fi
+  pt "npm publish" | jq -e '.decision == "allow"' >/dev/null || fail "a disabled guard still blocks"
+  pass "guards: observe first, signed deny with an attributed reason, bypass logged, database tampering never enforced, append-only log, report, CLI"
 fi
 
 if [ -n "${WATCHTOWER_INFORM_URL:-}" ]; then

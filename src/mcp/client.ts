@@ -10,9 +10,10 @@
 
 import type { RecalledLesson, RecalledSession } from '../brain/brief.js';
 import type { FailureMode } from '../brain/failure.js';
-import type { BrainApi, FailureInput, HandoffAction, HandoffInput, IntentInput, LessonEvidence, LogEntry, MemoryInput, ProposalRow, LessonPatch, NewLesson, ProfileInput, RecallInput, TurnHit, TurnSearch } from '../brain/service.js';
+import type { BrainApi, FailureInput, GuardInput, GuardPatch, HandoffAction, HandoffInput, PreToolInput, IntentInput, LessonEvidence, LogEntry, MemoryInput, ProposalRow, LessonPatch, NewLesson, ProfileInput, RecallInput, TurnHit, TurnSearch } from '../brain/service.js';
 import type { IntentPack } from '../brain/intent.js';
 import type { Handoff } from '../brain/handoff.js';
+import type { Decision as GuardDecision, Guard } from '../brain/guards.js';
 import type { Skill } from '../brain/skills.js';
 import type { Digest } from '../brain/digest.js';
 import type { Decision, Profile, ReportRow } from '../brain/gating.js';
@@ -69,6 +70,11 @@ export function httpBrain(baseUrl = process.env.WATCHTOWER_URL ?? DEFAULT_WATCHT
     proposeConsolidation: (project: string | null) => call<{ proposals: ProposalRow[] }>('POST', '/api/consolidate', { project }).then((r) => r.proposals),
     proposals: (status: string) => call<{ proposals: ProposalRow[] }>('GET', `/api/proposals${qs({ status })}`).then((r) => r.proposals),
     decideProposal: (id: string, decision: 'apply' | 'reject') => call<{ id: string; status: string; kept?: string }>('POST', `/api/proposals/${encodeURIComponent(id)}/${decision}`, {}),
+    guards: async (project?: string | null) => (await call<{ guards: Array<Guard & { verified: boolean }> }>('GET', `/api/guards${project ? `?project=${encodeURIComponent(project)}` : ''}`)).guards,
+    createGuard: (i: GuardInput) => call<Guard>('POST', '/api/guards', i),
+    updateGuard: (id: string, p: GuardPatch) => call<Guard>('PATCH', `/api/guards/${encodeURIComponent(id)}`, p),
+    preTool: (i: PreToolInput) => call<GuardDecision>('POST', '/api/hook/pre-tool', i),
+    guardReport: async (days: number) => (await call<{ rows: Array<{ guard_id: string; effect: string; n: number; sessions: number; last_at: string }> }>('GET', `/api/guards/report?days=${days}`)).rows,
     createHandoff: (i: HandoffInput) => call<Handoff>('POST', '/api/handoffs', i),
     handoffs: async (project: string | null, status?: string | null) => {
       const q = new URLSearchParams();

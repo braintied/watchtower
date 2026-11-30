@@ -119,6 +119,26 @@ OUT=$(jq -n -c --arg cwd "$TMP" '{session_id:"tf-1", cwd:$cwd, tool_name:"Bash",
 [ -z "$OUT" ] || fail "no note expected: $OUT"
 pass "PostToolUseFailure hook: failure sent, note returned as context, silent otherwise"
 
+# --- PreToolUse guards: deny and ask come back as decisions; allow, bypass and no server print nothing.
+pt() { jq -n -c --arg cwd "$TMP" --arg c "$1" '{session_id:"pt-1", cwd:$cwd, tool_name:"Bash", tool_input:{command:$c}}'; }
+OUT=$(pt "npm publish --tag next" | bash "$ROOT/hooks/pre-tool.sh")
+printf '%s' "$OUT" | jq -e '.hookSpecificOutput.hookEventName == "PreToolUse" and .hookSpecificOutput.permissionDecision == "deny" and (.hookSpecificOutput.permissionDecisionReason | test("STUB deny"))' >/dev/null || fail "pre-tool deny: $OUT"
+grep '/api/hook/pre-tool' "$TMP/requests.jsonl" | tail -1 | jq -e '.body.tool == "Bash" and .body.input.command == "npm publish --tag next" and .body.bypass == false' >/dev/null || fail "pre-tool payload"
+OUT=$(pt "git push origin main" | bash "$ROOT/hooks/pre-tool.sh")
+printf '%s' "$OUT" | jq -e '.hookSpecificOutput.permissionDecision == "ask"' >/dev/null || fail "pre-tool ask: $OUT"
+[ -z "$(pt "npm test" | bash "$ROOT/hooks/pre-tool.sh")" ] || fail "pre-tool printed for an allowed call"
+[ -z "$(pt "npm publish" | WATCHTOWER_GUARDS=off bash "$ROOT/hooks/pre-tool.sh")" ] || fail "bypass still blocked"
+grep '/api/hook/pre-tool' "$TMP/requests.jsonl" | tail -1 | jq -e '.body.bypass == true' >/dev/null || fail "bypass not reported to the server"
+[ -z "$(pt "npm publish" | WATCHTOWER_SESSION_WEBHOOK_URL=http://127.0.0.1:9/webhooks/session WATCHTOWER_URL=http://127.0.0.1:9 bash "$ROOT/hooks/pre-tool.sh")" ] || fail "pre-tool did not fail open"
+# The CLI vocabulary: Claude JSON, and text mode's exit 2 for a deny.
+if [ -f "$ROOT/dist/cli.mjs" ]; then
+  OUT=$(pt "npm publish" | WATCHTOWER_URL="$WATCHTOWER_URL" node "$ROOT/dist/cli.mjs" hook pre-tool --harness codex)
+  printf '%s' "$OUT" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null || fail "watchtower hook pre-tool: $OUT"
+  set +e; ERR=$(pt "npm publish" | WATCHTOWER_URL="$WATCHTOWER_URL" node "$ROOT/dist/cli.mjs" hook pre-tool --harness gemini --format text 2>&1 >/dev/null); CODE=$?; set -e
+  [ "$CODE" = 2 ] && printf '%s' "$ERR" | grep -q "STUB deny" || fail "text-mode deny: exit $CODE, $ERR"
+fi
+pass "PreToolUse guards hook: deny and ask decisions, silent on allow, bypass logged, fails open, any harness via watchtower hook"
+
 # --- Installed layout: the hooks work from ~/.claude/hooks/watchtower.
 (cd "$ROOT" && npx --no-install tsx scripts/install-hooks.ts --prompt-recall >/dev/null)
 [ -f "$HOME/.claude/hooks/watchtower/lib/refuse-hosted.sh" ] || fail "installer did not copy lib/"

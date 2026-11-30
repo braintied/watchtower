@@ -474,6 +474,30 @@ const memory = betaMemoryTool(watchtowerMemory(httpBrain(), { project: 'my-repo'
 
 Paths outside `/memories` (including URL-encoded `..`) are refused, generated files are read-only, and writes from a browser origin are refused like every other write. Notes stay notes: they never become lessons or rules on their own, because self-written memory is what hurt in the benchmarks. Any other agent can use the same store through `POST /api/memory` (`{project, model, command: {...}}`), which returns `{text, is_error}`.
 
+## Guards: enforcement for a few approved rules
+
+Lessons are advice. A **guard** is a narrow rule that a PreToolUse hook enforces: it either denies the tool call or asks the human. A wrong block is the fastest way to lose trust in a tool, so guards are deliberately hard to get wrong:
+
+```bash
+watchtower guards add --tool Bash --prefix "npm publish" --reason "Publishing is done by CI from tags, never by hand."
+watchtower guards report              # what each guard would have blocked
+watchtower guards mode g1a2b3c4 deny  # or ask; observe again; disable
+watchtower guards test "cd pkg && npm publish --tag next"
+```
+
+- **Owner only.** Only the owner creates guards. Each is signed with a key derived from `WATCHTOWER_API_TOKEN` (or `WATCHTOWER_GUARD_KEY`), which the database never holds. A guard edited in the database directly shows as `UNSIGNED` and is logged, never enforced.
+- **Narrow matching.** A guard names one tool (or a glob such as `mcp__*`) and one field: the `command`, a `path`, or `any`. Then one match:
+  - `prefix`: at a word boundary, checked on each part of a chained command;
+  - `glob`;
+  - `contains`;
+  - `regex`: capped length, with nested quantifiers refused.
+- **Observe first.** New guards only observe: they log what they would have blocked. Promote one after its report looks right.
+- **Every decision is logged**, append-only: blocked, asked, observed, unsigned, or bypassed. A call no guard matched leaves no trace. Forgetting a session forgets its entries.
+- **Override.** `WATCHTOWER_GUARDS=off` in the agent's environment lets a call through and records the bypass. `WATCHTOWER_GUARDS=observe` on the server turns every guard into observe, as a kill switch.
+- **Fails open.** No server, no answer within 1.5 s, or no `jq` all mean the call goes ahead.
+
+The plugin and `npm run install-hooks` register the PreToolUse hook. Other harnesses use `watchtower hook pre-tool --harness NAME` ([docs/harnesses.md](docs/harnesses.md)).
+
 ## Teams: one server, one token per person
 
 A team shares one Watchtower server, and each person gets their own token. With no members, nothing changes (solo mode).
@@ -910,6 +934,8 @@ streaming reducer that drops successful tool output) and
 | POST | `/api/memory` | One memory-tool command: `{project, model?, command: {command: "view", path: "/memories"}}` → `{text, is_error}` |
 | GET | `/.well-known/oauth-protected-resource/mcp`, `/.well-known/oauth-authorization-server` | OAuth discovery (with `WATCHTOWER_PUBLIC_URL`) |
 | GET/POST | `/oauth/authorize`, POST `/oauth/token`, `/oauth/register`, `/oauth/revoke` | OAuth for remote MCP clients |
+| POST | `/api/hook/pre-tool` | A guard decision for one tool call |
+| GET/POST/PATCH | `/api/guards[/:id]`, GET `/api/guards/report` | Guards (changes and the report: owner only) |
 | GET/POST/DELETE | `/api/members[/:id]` | Team members (owner only); the token is returned once |
 | GET/DELETE | `/api/oauth/grants[/:id]` | Approved clients; revoke one |
 | POST/GET | `/api/handoffs`, `/api/handoffs/:id`, POST `/api/handoffs/:id/actions` | Handoffs between agents (`claim`, `release`, `note`, `done`, `cancel`) |
@@ -933,6 +959,7 @@ In schema `watchtower` (`migrations/001_init.sql`, `002_brain.sql`):
 | `memory_files` | Notes written through the memory tool (`/memories/notes/**`), per project, redacted |
 | `oauth_clients`, `oauth_grants`, `oauth_codes`, `oauth_tokens` | Remote MCP clients and their grants; codes and tokens as hashes only |
 | `handoffs`, `coordination_log` | Work left between agents; every change to it, append-only |
+| `guards`, `guard_events` | Signed enforcement rules; every decision they took part in, append-only |
 | `members` | Team members; token hashes only. Sessions and directly written lessons carry `member_id` |
 | `otel_messages` | Messages rebuilt from agent telemetry: role, redacted text, tool, model, time |
 | `schema_migrations` | Which migration files have been applied |
@@ -995,6 +1022,9 @@ needs. Outside compose, put these in `.env.local`:
 | `WATCHTOWER_OAUTH_PASSWORD` | the API token | The secret you type to approve a client |
 | `WATCHTOWER_OAUTH_CLIENT_HOSTS` | `claude.ai` | Hosts whose OAuth client metadata documents are trusted |
 | `WATCHTOWER_MCP_AUTHLESS` | unset | `read`: read-only MCP with no token (see the warning above) |
+| `WATCHTOWER_GUARD_KEY` | derived from the API token | Key that signs guards; set it to keep signatures valid if you rotate the API token |
+| `WATCHTOWER_GUARDS` | `on` | Server: `observe` stops all enforcement (kill switch). Agent side: `off` bypasses for that agent, logged |
+| `WATCHTOWER_GUARD_TIMEOUT` | `1.5` | Seconds the PreToolUse hook waits before letting the call through |
 | `WATCHTOWER_TEAM_MIN_SOURCES` | `2` | Teams: how many different people's sessions must back a lesson before teammates see it |
 | `WATCHTOWER_MEMBER_DAILY_LESSONS` | `50` | Teams: lessons each person's agent may write per day |
 | `WATCHTOWER_OTEL` | `on` | `off` disables `/v1/logs` and `/v1/traces` |

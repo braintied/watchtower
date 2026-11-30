@@ -14,7 +14,7 @@ import { Hono, type Context } from 'hono';
 import { z } from 'zod';
 import { renderHandoff } from '../brain/handoff.js';
 import { requireOwner } from './auth.js';
-import { brain, ConflictError, ForbiddenError, RateLimitError, HandoffActionSchema, HandoffInputSchema, FailureInputSchema, IntentInputSchema, MemoryInputSchema, InvalidLessonError, LessonPatchSchema, NewLessonSchema, NotFoundError, ProfileInputSchema, TurnSearchSchema } from '../brain/service.js';
+import { brain, GuardInputSchema, GuardPatchSchema, PreToolInputSchema, ConflictError, ForbiddenError, RateLimitError, HandoffActionSchema, HandoffInputSchema, FailureInputSchema, IntentInputSchema, MemoryInputSchema, InvalidLessonError, LessonPatchSchema, NewLessonSchema, NotFoundError, ProfileInputSchema, TurnSearchSchema } from '../brain/service.js';
 import { TURN_CATEGORIES } from '../brain/classify.js';
 import { renderBrief } from '../brain/brief.js';
 import { renderDigest } from '../brain/digest.js';
@@ -186,6 +186,56 @@ export function brainRoutes(): Hono {
   // refused by rejectCrossOrigin like every other write.
   // Handoffs between agents: one record per task, atomic claims, and an
   // append-only coordination log. Text is redacted and injection-checked.
+  // Guards (enforcement). The hook endpoint is hot and must be fast; it
+  // fails open on the client, so an error here never blocks a tool call.
+  api.post('/hook/pre-tool', async (c) => {
+    const parsed = PreToolInputSchema.safeParse(await readJson(c));
+    if (!parsed.success) return c.json({ error: 'Validation failed', issues: z.treeifyError(parsed.error) }, 400);
+    try {
+      return c.json(await brain.preTool(parsed.data));
+    } catch (err) {
+      return fail(c, err);
+    }
+  });
+
+  api.get('/guards', async (c) => {
+    try {
+      return c.json({ guards: await brain.guards(param(c, 'project')) });
+    } catch (err) {
+      return fail(c, err);
+    }
+  });
+
+  api.post('/guards', requireOwner, async (c) => {
+    const parsed = GuardInputSchema.safeParse(await readJson(c));
+    if (!parsed.success) return c.json({ error: 'Validation failed', issues: z.treeifyError(parsed.error) }, 400);
+    try {
+      return c.json(await brain.createGuard(parsed.data), 201);
+    } catch (err) {
+      return fail(c, err);
+    }
+  });
+
+  api.patch('/guards/:id', requireOwner, async (c) => {
+    const id = c.req.param('id');
+    if (!z.uuid().safeParse(id).success) return c.json({ error: 'id must be a uuid' }, 400);
+    const parsed = GuardPatchSchema.safeParse(await readJson(c));
+    if (!parsed.success) return c.json({ error: 'Validation failed', issues: z.treeifyError(parsed.error) }, 400);
+    try {
+      return c.json(await brain.updateGuard(id, parsed.data));
+    } catch (err) {
+      return fail(c, err);
+    }
+  });
+
+  api.get('/guards/report', requireOwner, async (c) => {
+    try {
+      return c.json({ rows: await brain.guardReport(intParam(c, 'days', 1, 365) ?? 30) });
+    } catch (err) {
+      return fail(c, err);
+    }
+  });
+
   api.post('/handoffs', async (c) => {
     const parsed = HandoffInputSchema.safeParse(await readJson(c));
     if (!parsed.success) return c.json({ error: 'Validation failed', issues: z.treeifyError(parsed.error) }, 400);

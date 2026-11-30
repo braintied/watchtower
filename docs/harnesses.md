@@ -17,6 +17,7 @@ Watchtower does not depend on any one agent. Every harness reaches it through th
 | `tool-failure` | has this error been seen before? | PostToolUseFailure | AfterTool (on error) | PostToolUse (on error) | postToolUse (on error) | afterShellExecution (on error) |
 | `subagent-start` | a short brief for a subagent | SubagentStart | — | — | — | — |
 | `pre-compact` | asks the summary to keep `[wt:id]`s | PreCompact | PreCompress | — | — | — |
+| `pre-tool` | guards: deny or ask for owner-approved, signed rules | PreToolUse | BeforeTool | PreToolUse | preToolUse | beforeShellExecution |
 
 **How much is verified:**
 - **Claude Code:** the event names, input fields and the `hookSpecificOutput.additionalContext` output come from Anthropic's hook docs. The bundled scripts and the plugin use them directly.
@@ -30,6 +31,14 @@ The adapter tolerates the field-name variants we know of:
 - `tool_name` / `toolName`;
 - `error`, or `tool_response` with a non-zero `exit_code`;
 - `model` / `model.id`.
+
+## Guards: deny or ask, only for signed rules
+
+`watchtower hook pre-tool` returns a decision only when a guard matched:
+- **Claude Code format** (the default): `permissionDecision` `"deny"` or `"ask"`, with the guard's reason.
+- **`--format text`**: a deny prints the reason on stderr and exits 2, the usual "block" convention. An ask cannot be expressed in text, so it prints the reason and lets the call through.
+
+An allowed call prints nothing: Watchtower never pre-approves a tool call. The hook fails open. Within `WATCHTOWER_GUARD_TIMEOUT` (1.5 s), a slow or absent server means the call goes ahead. Other harnesses' blocking formats are less verified than Claude Code's, so test a guard in `ask` mode there first.
 
 ## Failure recall: observe, then inform
 
