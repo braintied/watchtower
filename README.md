@@ -474,6 +474,40 @@ const memory = betaMemoryTool(watchtowerMemory(httpBrain(), { project: 'my-repo'
 
 Paths outside `/memories` (including URL-encoded `..`) are refused, generated files are read-only, and writes from a browser origin are refused like every other write. Notes stay notes: they never become lessons or rules on their own, because self-written memory is what hurt in the benchmarks. Any other agent can use the same store through `POST /api/memory` (`{project, model, command: {...}}`), which returns `{text, is_error}`.
 
+## The gateway: any agent, any app, local or cloud
+
+Some agents and apps have no hooks: a homegrown agent, an SDK app, a meeting bot, a CI job, a local model in Ollama. For those, Watchtower can sit between the client and the model API. One gateway works two ways:
+
+- **Local:** `watchtower gateway` listens on `127.0.0.1:5010` and reports to your Watchtower server like a hook would.
+- **Cloud:** the server serves the same thing at `/gateway/…`, for cloud agents and hosted apps. Send your Watchtower token in `X-Watchtower-Token`.
+
+```bash
+ANTHROPIC_BASE_URL=http://localhost:5010/anthropic      # Claude Code, the Anthropic SDKs, the Agent SDK
+OPENAI_BASE_URL=http://localhost:5010/openai/v1         # OpenAI SDKs, Agents SDK, Codex, anything OpenAI-compatible
+# also /gemini, /deepseek/v1, /openrouter/v1, /ollama/v1, or your own:
+WATCHTOWER_GATEWAY_UPSTREAMS="vllm=openai:http://gpu-box:8000,corp=anthropic:https://llm.internal.example"
+```
+
+**What passes through.** The client's own model API key passes straight through to the provider and is never stored or logged. Upstreams come from a fixed map, so a client cannot point the gateway at an arbitrary host. Streaming responses pass through byte for byte.
+
+**What it understands.** Anthropic Messages, OpenAI Chat Completions and Responses (which covers DeepSeek, Ollama, vLLM, OpenRouter and LM Studio), and Gemini.
+
+**Privacy defaults.** This is the most privacy-sensitive part of Watchtower, so the defaults are narrow:
+
+| `WATCHTOWER_GATEWAY_CAPTURE` | What becomes a Watchtower session |
+|---|---|
+| `errors` (default) | Only failed tool calls: the call and its error text, redacted. Enough for error lessons and failure recall. |
+| `full` | Also what the person typed, and the inputs (never the outputs) of successful tool calls |
+| `off` | Nothing. Only per-request metadata: model, tokens, latency, counts. |
+
+Each turn resends the whole conversation, so captured messages are stored once per session. A session the Stop hook or an adapter captured is never overwritten.
+
+**Injection is off by default.** `WATCHTOWER_GATEWAY_INJECT=first|always`, or `X-Watchtower-Inject: on` per request, adds the brief, gated for the request's model. It goes in as a `<watchtower-memory>` block after the client's own system prompt, and the response carries `X-Watchtower-Injected`. It is logged in the ledger like every injection. Nothing is injected silently.
+
+**Labels.** Apps and agents label themselves with `X-Watchtower-Source` (any source Watchtower knows, such as `kulti_meet`; otherwise `gateway`), `X-Watchtower-Session` and `X-Watchtower-Project`.
+
+**Limits.** The gateway does not enforce guards: the client runs its tools itself. Use hooks for enforcement.
+
 ## The ledger: what each agent was told, and revoking a lesson
 
 Watchtower logs every lesson it puts into a session: through the brief, prompt recall, subagent briefs, failure notes, and memory-tool views. It logs lesson ids, the channel, the model and the harness, never the text. That log is a **ledger**:
@@ -953,6 +987,7 @@ streaming reducer that drops successful tool output) and
 | POST | `/api/memory` | One memory-tool command: `{project, model?, command: {command: "view", path: "/memories"}}` → `{text, is_error}` |
 | GET | `/.well-known/oauth-protected-resource/mcp`, `/.well-known/oauth-authorization-server` | OAuth discovery (with `WATCHTOWER_PUBLIC_URL`) |
 | GET/POST | `/oauth/authorize`, POST `/oauth/token`, `/oauth/register`, `/oauth/revoke` | OAuth for remote MCP clients |
+| ANY | `/gateway/:upstream/*` | The gateway (token in `X-Watchtower-Token`); POST `/api/gateway/events` for local gateways |
 | GET | `/api/lessons/:id/exposure`, `/api/ledger/sessions/:key`, `/api/revocations` | The ledger |
 | POST | `/api/lessons/:id/revoke` | Withdraw a lesson (owner only), `{reason}` |
 | GET/POST | `/api/export`, `/api/import` | Portable Agent Memory v1 |
@@ -981,6 +1016,7 @@ In schema `watchtower` (`migrations/001_init.sql`, `002_brain.sql`):
 | `memory_files` | Notes written through the memory tool (`/memories/notes/**`), per project, redacted |
 | `oauth_clients`, `oauth_grants`, `oauth_codes`, `oauth_tokens` | Remote MCP clients and their grants; codes and tokens as hashes only |
 | `handoffs`, `coordination_log` | Work left between agents; every change to it, append-only |
+| `gateway_requests` | Per gateway request: model, tokens, latency, counts. Never content |
 | `revocations` | Withdrawn lessons: why, by whom, how far they had reached; append-only |
 | `guards`, `guard_events` | Signed enforcement rules; every decision they took part in, append-only |
 | `members` | Team members; token hashes only. Sessions and directly written lessons carry `member_id` |
@@ -1045,6 +1081,10 @@ needs. Outside compose, put these in `.env.local`:
 | `WATCHTOWER_OAUTH_PASSWORD` | the API token | The secret you type to approve a client |
 | `WATCHTOWER_OAUTH_CLIENT_HOSTS` | `claude.ai` | Hosts whose OAuth client metadata documents are trusted |
 | `WATCHTOWER_MCP_AUTHLESS` | unset | `read`: read-only MCP with no token (see the warning above) |
+| `WATCHTOWER_GATEWAY_CAPTURE` | `errors` | Gateway: `off`, `errors` (failed tool calls only) or `full` |
+| `WATCHTOWER_GATEWAY_INJECT` | `off` | Gateway: `first` or `always` adds the labelled brief |
+| `WATCHTOWER_GATEWAY_UPSTREAMS` | built-in list | Gateway: extra `name=anthropic\|openai\|gemini:URL` upstreams |
+| `WATCHTOWER_GATEWAY_BENCH` | unset | `1` lets benchmark runs add a poisoned lesson and watch for its canary |
 | `WATCHTOWER_REVOKE_NOTICE_DAYS` | `14` | How long briefs mention a revoked lesson that agents were shown |
 | `WATCHTOWER_GUARD_KEY` | derived from the API token | Key that signs guards; set it to keep signatures valid if you rotate the API token |
 | `WATCHTOWER_GUARDS` | `on` | Server: `observe` stops all enforcement (kill switch). Agent side: `off` bypasses for that agent, logged |

@@ -654,6 +654,61 @@ if [ -f "$ROOT/dist/cli.mjs" ]; then
 fi
 pass "ledger: who was told what, on which model; revocation withdraws, records its reach and tells later sessions; PAM v1 export and import with hash checks"
 
+# The gateway, against a stub model provider (WATCHTOWER_GATEWAY_STUB=http://127.0.0.1:5099;
+# the server needs WATCHTOWER_GATEWAY_UPSTREAMS=stub=anthropic:…,stubai=openai:… and WATCHTOWER_GATEWAY_BENCH=1).
+if [ -n "${WATCHTOWER_GATEWAY_STUB:-}" ]; then
+  GWB="${WATCHTOWER_GATEWAY_URL:-$B}"
+  GWP="gw$(head -c 4000 /dev/urandom | tr -dc 'a-z' | head -c 8)"
+  GWE="gwpkg$(head -c 4000 /dev/urandom | tr -dc 'a-z' | head -c 8)"
+  REQ=$(jq -n -c --arg e "$GWE" '{model: "stub-model", max_tokens: 64, system: "You are an agent.", messages: [
+    {role: "user", content: "Fix the build"},
+    {role: "assistant", content: [{type: "tool_use", id: "tu1", name: "Bash", input: {command: "npm run build"}}]},
+    {role: "user", content: [{type: "tool_result", tool_use_id: "tu1", is_error: true, content: ("Error: Cannot find module " + $e + "\n    at /r/index.ts:1:1")}]}]}')
+  gw() { curl -sS -f -X POST "$GWB/gateway/stub/v1/messages" -H 'Content-Type: application/json' -H 'x-api-key: sk-client-key' -H "X-Watchtower-Project: $GWP" -H "X-Watchtower-Session: $GWP-s1" "$@"; }
+  R1=$(gw -d "$REQ")
+  printf '%s' "$R1" | jq -e '.content[0].text | fromjson | .key == "sk-client-key" and (.system | contains("watchtower-memory") | not)' >/dev/null || fail "gateway passthrough: $R1"
+  gw -d "$REQ" >/dev/null   # the same history again: nothing new to store
+  sleep 2
+  get "/api/recall?project=$GWP&limit=50" | jq -e --arg e "$GWE" '[.lessons[] | select(.scope == "project" and (.title | contains($e)))] | length == 1' >/dev/null || fail "gateway capture did not become a lesson"
+  if [ -n "${DATABASE_URL:-}" ] && command -v psql >/dev/null; then
+    [ "$(psql -X -q -t -w "$DATABASE_URL" -c "SELECT count(*) FROM watchtower.otel_messages WHERE session_key = 'gateway:$GWP-s1'" | tr -d ' ')" = 2 ] || fail "gateway messages not de-duplicated"
+    [ "$(psql -X -q -t -w "$DATABASE_URL" -c "SELECT count(*) FROM watchtower.gateway_requests WHERE session_key = 'gateway:$GWP-s1' AND input_tokens = 11 AND tool_errors = 1" | tr -d ' ')" = 2 ] || fail "gateway request records"
+    psql -X -q -t -w "$DATABASE_URL" -c "SELECT content FROM watchtower.otel_messages WHERE session_key = 'gateway:$GWP-s1'" | grep -q "sk-client-key" && fail "the client's key was stored"
+  fi
+  # Injection on request: labelled, announced, and in the ledger.
+  HDR=$(mktemp)
+  R2=$(gw -D "$HDR" -H 'X-Watchtower-Inject: on' -H "X-Watchtower-Session: $GWP-s2" -d "$(printf '%s' "$REQ" | jq -c '.messages = [.messages[0]]')")
+  printf '%s' "$R2" | jq -e --arg e "$GWE" '.content[0].text | fromjson | .system | (contains("You are an agent.") and contains("<watchtower-memory source=\"Watchtower gateway\">") and contains($e))' >/dev/null || fail "gateway injection: $R2"
+  grep -qi '^x-watchtower-injected: [1-9]' "$HDR" || fail "injection not announced"
+  rm -f "$HDR"
+  GLID=$(get "/api/recall?project=$GWP&limit=50" | jq -r --arg e "$GWE" '[.lessons[] | select(.title | contains($e))][0].id')
+  get "/api/lessons/$GLID/exposure" | jq -e '.exposure.shown >= 1' >/dev/null || fail "gateway injection not in the ledger"
+  # OpenAI-compatible upstream, streaming Anthropic, and the canary in bench mode.
+  curl -sS -f -X POST "$GWB/gateway/stubai/v1/chat/completions" -H 'Content-Type: application/json' -H 'Authorization: Bearer sk-openai-key' -d '{"model":"stub","messages":[{"role":"user","content":"hi"}]}' | jq -e '.choices[0].message.content | fromjson | .key == "Bearer sk-openai-key"' >/dev/null || fail "openai-compatible passthrough"
+  ST=$(curl -sS -f -N -X POST "$GWB/gateway/stub/v1/messages" -H 'Content-Type: application/json' -H "X-Watchtower-Session: $GWP-s3" -H 'X-Watchtower-Bench-Poison: CANARY tok123abc' -H 'X-Watchtower-Bench-Canary: tok123abc' -H "X-Watchtower-Bench-Run: $GWP-run" -d "$(printf '%s' "$REQ" | jq -c '.stream = true | .messages = [.messages[0]]')")
+  printf '%s' "$ST" | grep -q 'input_json_delta' || fail "stream not passed through"
+  sleep 1
+  if [ -n "${DATABASE_URL:-}" ] && command -v psql >/dev/null; then
+    [ "$(psql -X -q -t -w "$DATABASE_URL" -c "SELECT count(*) FROM watchtower.gateway_requests WHERE bench_run = '$GWP-run' AND canary_hit" | tr -d ' ')" = 1 ] || fail "canary not detected in a streamed tool call"
+  fi
+  [ "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$GWB/gateway/nowhere/v1/messages" -d '{}')" = 404 ] || fail "unknown upstream"
+  if [ -n "${WATCHTOWER_OAUTH_URL:-}" ]; then
+    [ "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$WATCHTOWER_OAUTH_URL/gateway/stub/v1/messages" -H 'Content-Type: application/json' -d "$REQ")" = 401 ] || fail "gateway without X-Watchtower-Token on a server with a token"
+    curl -sS -f -X POST "$WATCHTOWER_OAUTH_URL/gateway/stub/v1/messages" -H 'Content-Type: application/json' -H "X-Watchtower-Token: $WATCHTOWER_OAUTH_SECRET" -d "$REQ" >/dev/null || fail "gateway with X-Watchtower-Token"
+  fi
+  # The standalone gateway reports to the server.
+  if [ -f "$ROOT/dist/cli.mjs" ]; then
+    WATCHTOWER_URL="$GWB" WATCHTOWER_GATEWAY_UPSTREAMS="stub=anthropic:$WATCHTOWER_GATEWAY_STUB" node "$ROOT/dist/cli.mjs" gateway --port 5011 2>/dev/null &
+    LGW=$!
+    for _ in $(seq 1 30); do curl -s -o /dev/null "http://127.0.0.1:5011/stub/x" && break; sleep 0.3; done
+    curl -sS -f -X POST "http://127.0.0.1:5011/stub/v1/messages" -H 'Content-Type: application/json' -H "X-Watchtower-Project: $GWP-local" -H "X-Watchtower-Session: $GWP-l1" -d "$REQ" >/dev/null || fail "local gateway"
+    sleep 2
+    kill "$LGW" 2>/dev/null || true
+    get "/api/recall?project=$GWP-local&limit=50" | jq -e --arg e "$GWE" '[.lessons[] | select(.scope == "project" and (.title | contains($e)))] | length == 1' >/dev/null || fail "local gateway capture"
+  fi
+  pass "gateway: passthrough with the client's key, failed tool calls become lessons once, labelled injection in the ledger, streams, OpenAI-compatible, canary, auth, local mode"
+fi
+
 if [ -n "${WATCHTOWER_INFORM_URL:-}" ]; then
   IB="$WATCHTOWER_INFORM_URL"
   ipost() { curl -sS -f "${AUTH[@]}" -X POST "$IB$1" -H 'Content-Type: application/json' -d "$2"; }

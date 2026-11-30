@@ -63,12 +63,16 @@ jobs:
           SUPABASE_SERVICE_KEY: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJyb2xlIjoic2VydmljZV9yb2xlIn0.M2d2z4SFn5C7HlJlaSLfrzuYim9nbY_XI40uWFN3hEE # git-secret-allow: published local default
           WATCHTOWER_HOLDOUT: '0'
         run: |
+          nohup node test/stub-llm.mjs 5099 > /tmp/stub-llm.log 2>&1 &
+          export WATCHTOWER_GATEWAY_UPSTREAMS=stub=anthropic:http://127.0.0.1:5099,stubai=openai:http://127.0.0.1:5099 WATCHTOWER_GATEWAY_BENCH=1
           WATCHTOWER_FAILURE_RECALL=inform PORT=5004 nohup node dist/index.mjs > /tmp/wt5004.log 2>&1 &
           WATCHTOWER_MEMBER_DAILY_LESSONS=3 WATCHTOWER_PUBLIC_URL=http://localhost:5005 WATCHTOWER_API_TOKEN=ci-oauth-owner-secret-1 PORT=5005 nohup node dist/index.mjs > /tmp/wt5005.log 2>&1 &
           for p in 5004 5005; do for _ in $(seq 1 30); do curl -sf "http://localhost:$p/health" >/dev/null && break; sleep 1; done; done
       - name: Ingest, recall, brief, turns, MCP, CLI, board, OTLP, OAuth
         env:
           WATCHTOWER_INFORM_URL: http://localhost:5004
+          WATCHTOWER_GATEWAY_URL: http://localhost:5004
+          WATCHTOWER_GATEWAY_STUB: http://127.0.0.1:5099
           WATCHTOWER_OAUTH_URL: http://localhost:5005
           WATCHTOWER_OAUTH_SECRET: ci-oauth-owner-secret-1
           DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:54322/postgres

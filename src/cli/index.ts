@@ -781,6 +781,15 @@ async function cmdImportMemory(a: Args): Promise<void> {
   for (const f of r.refused) process.stdout.write(`  refused "${f.statement}": ${f.error}\n`);
 }
 
+async function cmdGateway(a: Args): Promise<void> {
+  const { startLocalGateway } = await import('../gateway/local.js');
+  const port = Number(flag(a, 'port') ?? process.env.WATCHTOWER_GATEWAY_PORT ?? 5010);
+  const g = await startLocalGateway({ port, host: flag(a, 'host'), base: BASE, token: TOKEN, api: httpBrain(BASE, TOKEN) });
+  const u = `http://127.0.0.1:${g.port}`;
+  process.stderr.write(`Watchtower gateway on ${u} (capture ${process.env.WATCHTOWER_GATEWAY_CAPTURE ?? 'errors'}, inject ${process.env.WATCHTOWER_GATEWAY_INJECT ?? 'off'}), reporting to ${BASE}\n\n  ANTHROPIC_BASE_URL=${u}/anthropic\n  OPENAI_BASE_URL=${u}/openai/v1\n  (Gemini: ${u}/gemini, DeepSeek: ${u}/deepseek/v1, Ollama: ${u}/ollama/v1, OpenRouter: ${u}/openrouter/v1)\n`);
+  await new Promise(() => undefined);
+}
+
 async function cmdConnections(a: Args): Promise<void> {
   const revoke = flag(a, 'revoke');
   const url = revoke !== undefined ? `${BASE}/api/oauth/grants/${encodeURIComponent(revoke)}` : `${BASE}/api/oauth/grants`;
@@ -905,6 +914,7 @@ const HELP = `watchtower ${WATCHTOWER_VERSION}
   revoke LESSON_ID --reason "why"   withdraw a lesson everywhere; agents shown it are told (owner only)
   export-memory [--project NAME|all] [--out FILE] [--schema]   Portable Agent Memory v1 (docs/memory-format.md)
   import-memory FILE [--project NAME]   import a PAM v1 document as candidate lessons
+  gateway [--port 5010]   a local model-API proxy: capture failed tool calls, optional labelled memory injection, for agents with no hooks
   connections [--revoke GRANT_ID] [--all] [--json]   remote MCP clients you approved (claude.ai, Desktop, Claude Code)
   forget SESSION_KEY --yes
   install-shell [--shell zsh|bash]
@@ -971,6 +981,8 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
       return cmdExportMemory(a);
     case 'import-memory':
       return cmdImportMemory(a);
+    case 'gateway':
+      return cmdGateway(a);
     case 'connections':
       return cmdConnections(a);
     case 'forget':

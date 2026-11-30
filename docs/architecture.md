@@ -63,6 +63,8 @@ Fly.io) live in [README.md](../README.md). Agents:
 | A slow or absent server never blocks a tool call | `hooks/pre-tool.sh` and `watchtower hook pre-tool` fail open |
 | A withdrawn lesson is followed by a notice where it was shown | `revoke` in `src/brain/service.ts`, `renderRevocationNotice` in `src/brain/ledger.ts` |
 | An imported record that changed in transit is dropped | `readPam` in `src/brain/ledger.ts` (content_sha256) |
+| The gateway never stores a client's API key, and reaches only configured hosts | `createGateway` in `src/gateway/app.ts` (headers forwarded, not recorded; fixed upstream map; path checks) |
+| Gateway injection is never silent | `wrapBlock` and the `X-Watchtower-Injected` header in `src/gateway/` |
 | Memory-tool paths stay under `/memories` | `safePath` in `src/brain/memory-tool.ts` |
 | Secrets are stripped before storage | `src/lib/redact.ts`, on ingest and on every lesson write |
 | A web page cannot write lessons | `rejectCrossOrigin` in `src/api/auth.ts` |

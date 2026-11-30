@@ -12,7 +12,7 @@
 
 import { timingSafeEqual } from 'node:crypto';
 import type { MiddlewareHandler } from 'hono';
-import { currentIdentity, OWNER, withIdentity } from '../lib/identity.js';
+import { currentIdentity, OWNER, withIdentity, type Identity } from '../lib/identity.js';
 
 function safeEqual(a: string, b: string): boolean {
   const ab = Buffer.from(a);
@@ -74,18 +74,24 @@ export function rejectCrossOrigin(extra: string | undefined): MiddlewareHandler 
  *
  * The rest of the request runs with that identity (src/lib/identity.ts).
  */
+/** Who a bearer token belongs to: an identity, or null when it is refused. */
+export async function resolveIdentity(bearer: string, token: string | undefined, lookup: (t: string) => Promise<{ id: string; name: string } | null>): Promise<Identity | null> {
+  const noToken = token === undefined || token === '';
+  if (bearer !== '' && !noToken && safeEqual(bearer, token)) return OWNER;
+  if (bearer.startsWith('wtm_')) {
+    const m = await lookup(bearer).catch(() => null);
+    if (m !== null) return { kind: 'member', member_id: m.id, name: m.name };
+  }
+  if (bearer === '' && noToken) return OWNER;
+  return null;
+}
+
 export function identityAuth(token: string | undefined, lookup: (t: string) => Promise<{ id: string; name: string } | null>): MiddlewareHandler {
   return async (c, next) => {
-    const header = c.req.header('authorization') ?? '';
-    const bearer = /^Bearer\s+(.+)$/i.exec(header)?.[1]?.trim() ?? '';
-    const noToken = token === undefined || token === '';
-    if (bearer !== '' && !noToken && safeEqual(bearer, token)) return withIdentity(OWNER, () => next());
-    if (bearer.startsWith('wtm_')) {
-      const m = await lookup(bearer).catch(() => null);
-      if (m !== null) return withIdentity({ kind: 'member', member_id: m.id, name: m.name }, () => next());
-    }
-    if (bearer === '' && noToken) return withIdentity(OWNER, () => next());
-    return c.json({ error: 'unauthorized' }, 401, { 'WWW-Authenticate': 'Bearer realm="watchtower"' });
+    const bearer = /^Bearer\s+(.+)$/i.exec(c.req.header('authorization') ?? '')?.[1]?.trim() ?? '';
+    const id = await resolveIdentity(bearer, token, lookup);
+    if (id === null) return c.json({ error: 'unauthorized' }, 401, { 'WWW-Authenticate': 'Bearer realm="watchtower"' });
+    return withIdentity(id, () => next());
   };
 }
 

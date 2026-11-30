@@ -30,6 +30,8 @@ export const CODING_SESSION_SOURCES = [
   'aider',
   'zed',
   'amp',
+  // Anything routed through the Watchtower gateway that does not name itself.
+  'gateway',
   'other',
 ] as const;
 

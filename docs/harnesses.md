@@ -5,9 +5,10 @@ Watchtower does not depend on any one agent. Every harness reaches it through th
 1. **MCP tools.** Every MCP client supports tools: `recall`, `expand_intent`, `lesson_evidence`, `search_history`, `record_lesson`, `update_lesson`, `digest`, `get_session`, `stats`. Use stdio (`node dist/mcp/stdio.mjs`) or Streamable HTTP (`http://localhost:5003/mcp`).
 2. **Files in the repo.** `watchtower export-rules --write` (AGENTS.md and each tool's native rules file) and `watchtower export-skills --write` (Agent Skills).
 3. **Hooks**, through one vocabulary: `watchtower hook EVENT --harness NAME`. It reads the harness's hook JSON on stdin and prints Claude Code-style JSON (`--format claude`, the default) or plain text (`--format text`). If the server is slow or absent, it prints nothing and exits 0.
-4. **Capture**: the Stop hook (Claude Code), `watchtower sync` (Codex, Cursor, OpenCode, Grok, the terminal, Claude Code auto memory), `watchtower import` (chat exports), OpenTelemetry (`/v1/logs`, `/v1/traces`: any agent that exports OTLP/HTTP JSON), or a POST from anything.
-5. **Portable Agent Memory**: `watchtower export-memory` / `import-memory` ([memory-format.md](memory-format.md)), for any memory system that reads or writes it.
-6. **Anthropic's memory tool**: `POST /api/memory`, or `watchtowerMemory()` with the SDK's `betaMemoryTool`.
+4. **The gateway** (`watchtower gateway`, or the server's `/gateway`): for agents and apps with no hooks. Set the client's base URL, and failed tool calls become sessions; labelled injection is optional.
+5. **Capture**: the Stop hook (Claude Code), `watchtower sync` (Codex, Cursor, OpenCode, Grok, the terminal, Claude Code auto memory), `watchtower import` (chat exports), OpenTelemetry (`/v1/logs`, `/v1/traces`: any agent that exports OTLP/HTTP JSON), or a POST from anything.
+6. **Portable Agent Memory**: `watchtower export-memory` / `import-memory` ([memory-format.md](memory-format.md)), for any memory system that reads or writes it.
+7. **Anthropic's memory tool**: `POST /api/memory`, or `watchtowerMemory()` with the SDK's `betaMemoryTool`.
 
 ## The hook vocabulary
 

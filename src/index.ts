@@ -19,9 +19,12 @@ import { createRetention } from './inngest/retention.js';
 import { handleSessionWebhook } from './webhook/session.js';
 import { handleSessionStartWebhook } from './webhook/session-start.js';
 import { brainRoutes } from './api/routes.js';
-import { identityAuth, rejectCrossOrigin, requireOwner } from './api/auth.js';
+import { identityAuth, rejectCrossOrigin, requireOwner, resolveIdentity } from './api/auth.js';
 import { addMember, listMembers, memberForToken, revokeMember } from './team/members.js';
 import { otlpHandler } from './otel/receiver.js';
+import { createGateway, gatewayConfig } from './gateway/app.js';
+import { GatewayEventsSchema, recordGateway } from './gateway/record.js';
+import { withIdentity } from './lib/identity.js';
 import { oauthConfig } from './oauth/core.js';
 import { mcpGuard, oauthRoutes } from './oauth/routes.js';
 import { listGrants, revokeGrant } from './oauth/store.js';
@@ -84,6 +87,33 @@ for (const signal of ['logs', 'traces'] as const) {
   );
 }
 
+// The gateway (model-API proxy), mounted for cloud agents and apps. The
+// provider's own Authorization header passes through, so Watchtower's
+// token travels in X-Watchtower-Token instead.
+const gw = gatewayConfig();
+const internalIngest = (authz: string | undefined) => (payload: Record<string, unknown>) => {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (authz !== undefined) headers.Authorization = authz;
+  return Promise.resolve(app.fetch(new Request('http://watchtower.internal/webhooks/session', { method: 'POST', headers, body: JSON.stringify(payload) })));
+};
+app.use('/gateway/*', sameOrigin, async (c, next) => {
+  const t = (c.req.header('x-watchtower-token') ?? '').trim();
+  const id = await resolveIdentity(t, token, memberForToken);
+  if (id === null) return c.json({ error: 'unauthorized: send your Watchtower token in X-Watchtower-Token' }, 401);
+  c.set('gatewayToken' as never, t as never);
+  return withIdentity(id, () => next());
+});
+app.route(
+  '/gateway',
+  createGateway({
+    ...gw,
+    bench: process.env.WATCHTOWER_GATEWAY_BENCH === '1',
+    brief: (i) => brain.brief({ project: i.project, model: i.model, session_key: i.session_key, harness: i.harness, reason: 'startup' }),
+    // The captured session belongs to whoever called: their own token goes to the webhook.
+    record: (m, r, t) => recordGateway(m, r, internalIngest(t !== undefined && t !== '' ? `Bearer ${t}` : undefined)),
+  }),
+);
+
 // Every /api route needs the token, except Inngest's (it signs its own).
 // Guarding the prefix, not a list, means a new route cannot ship open.
 app.use('/api/*', async (c, next) => (c.req.path.startsWith('/api/inngest') ? next() : auth(c, next)));
@@ -96,6 +126,14 @@ app.delete('/api/oauth/grants/:id', async (c) => {
   const id = c.req.param('id');
   if (!/^[0-9a-f-]{36}$/i.test(id)) return c.json({ error: 'id must be a uuid' }, 400);
   return (await revokeGrant(id)) ? c.json({ id, revoked: true }) : c.json({ error: 'no active grant with that id' }, 404);
+});
+
+// Standalone gateways (watchtower gateway) report here.
+app.post('/api/gateway/events', async (c) => {
+  const parsed = GatewayEventsSchema.safeParse(await c.req.json().catch(() => undefined));
+  if (!parsed.success) return c.json({ error: 'Validation failed' }, 400);
+  await recordGateway(parsed.data.messages, parsed.data.request as never, internalIngest(c.req.header('authorization')));
+  return c.json({ ok: true });
 });
 
 // Team members (owner only). A member's token is shown once, at creation.
