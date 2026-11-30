@@ -150,7 +150,7 @@ export function brainRoutes(): Hono {
     }
   });
 
-  api.post('/consolidate', async (c) => {
+  api.post('/consolidate', requireOwner, async (c) => {
     const body = (await readJson(c)) as { project?: string | null } | undefined;
     try {
       return c.json({ proposals: await brain.proposeConsolidation(body?.project ?? null) });
@@ -159,7 +159,7 @@ export function brainRoutes(): Hono {
     }
   });
 
-  api.get('/proposals', async (c) => {
+  api.get('/proposals', requireOwner, async (c) => {
     const status = param(c, 'status') ?? 'proposed';
     if (!['proposed', 'applied', 'rejected'].includes(status)) return c.json({ error: 'status must be proposed, applied or rejected' }, 400);
     try {
@@ -350,7 +350,7 @@ export function brainRoutes(): Hono {
     }
   });
 
-  api.get('/gating', async (c) => {
+  api.get('/gating', requireOwner, async (c) => {
     try {
       return c.json(await brain.gatingReport(intParam(c, 'days', 1, 3650) ?? 90));
     } catch (err) {

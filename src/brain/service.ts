@@ -489,20 +489,24 @@ export const brain: BrainApi = {
       .maybeSingle();
     if (error !== null) throw new Error(`evidence failed: ${error.message}`);
     if (lesson === null) throw new NotFoundError(`no lesson ${id}`);
+    // Team mode: a lesson you cannot see reads as absent.
+    if ((await gateLessons([lesson as { id: string }])).length === 0) throw new NotFoundError(`no lesson ${id}`);
     const { data: sightings } = await queryWatchtower('lesson_sightings')
-      .select('status, excerpt, seen_at, coding_sessions(session_key, source, model, git_head, project_slug)')
+      .select('status, excerpt, seen_at, coding_sessions(session_key, source, model, git_head, project_slug, member_id)')
       .eq('lesson_id', id)
       .order('seen_at', { ascending: false })
       .limit(50);
-    return {
-      lesson: lesson as Record<string, unknown>,
-      sightings: ((sightings ?? []) as unknown as Array<{ status: string; excerpt: string | null; seen_at: string; coding_sessions: Record<string, unknown> | null }>).map((x) => ({
-        status: x.status,
-        seen_at: x.seen_at,
-        excerpt: x.excerpt,
-        ...(x.coding_sessions ?? {}),
-      })),
-    };
+    const out = [];
+    for (const x of (sightings ?? []) as unknown as Array<{ status: string; excerpt: string | null; seen_at: string; coding_sessions: (Record<string, unknown> & { member_id?: string | null }) | null }>) {
+      const { member_id, ...session } = x.coding_sessions ?? {};
+      // Someone else's sighting: that it happened, not what was said or which session.
+      if (!(await ownsSession((member_id as string | null | undefined) ?? null))) {
+        out.push({ status: x.status, seen_at: x.seen_at, excerpt: null, source: session.source, model: session.model, project_slug: session.project_slug, session_key: null, git_head: null, teammate: true });
+        continue;
+      }
+      out.push({ status: x.status, seen_at: x.seen_at, excerpt: x.excerpt, ...session });
+    }
+    return { lesson: lesson as Record<string, unknown>, sightings: out };
   },
 
   async markStale(ids, reason) {

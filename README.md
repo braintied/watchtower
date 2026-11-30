@@ -494,7 +494,7 @@ Each person sets `WATCHTOWER_API_TOKEN` to their own token in their hooks, CLI a
 - the "last session" line in the brief;
 - memory-tool notes.
 
-Someone else's session reads as not found. Nobody can overwrite another person's session by reusing its key.
+Someone else's session reads as not found, and nobody can overwrite another person's session by reusing its key. `lesson_evidence` shows a teammate's sighting only as status, time, tool and model, with no excerpt and no session key.
 
 **What is shared, and when.** Lessons are shared, behind an evidence gate. A shared memory is exactly what memory-injection attacks target ([MINJA](https://arxiv.org/abs/2503.03704)): one person's agent, or one poisoned transcript, would otherwise put a "lesson" into everyone's context. A lesson reaches your brief, recall, failure notes and rules export only if one of these holds:
 - the owner approved it (`PATCH /api/lessons/:id {"approved": true}`);
@@ -504,7 +504,7 @@ Someone else's session reads as not found. Nobody can overwrite another person's
 
 **Limits and permissions.**
 - Each person's agent can write at most `WATCHTOWER_MEMBER_DAILY_LESSONS` (default 50) lessons a day.
-- Only the owner can approve lessons, apply merges, change gating profiles, mark lessons stale, manage members and see OAuth grants.
+- Only the owner can approve lessons, propose and apply merges, read the gating report and change profiles, mark lessons stale, manage members and see OAuth grants.
 - Handoffs are shared by design: they are how agents coordinate.
 
 **Revoking.** A revoked member's token stops working at once on the server that revoked it, and within 30 seconds on any other server process.

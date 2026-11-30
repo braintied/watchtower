@@ -558,6 +558,9 @@ if [ -n "${WATCHTOWER_OAUTH_URL:-}" ] && [ -n "${WATCHTOWER_OAUTH_SECRET:-}" ]; 
   # A second person's evidence opens it to the team.
   as "$TBOB" -f -X POST "$TB/webhooks/session" -H 'Content-Type: application/json' -d "$(sess "claude:$TP-bob")" >/dev/null
   seen "$TBOB" || fail "bob does not see a lesson two people back"
+  ELID=$(as "$TBOB" -f "$TB/api/recall?project=$TP&limit=50" | jq -r --arg e "$ERRWORD" '[.lessons[] | select(.title | contains($e))][0].id')
+  EV=$(as "$TBOB" -f "$TB/api/lessons/$ELID/evidence")
+  printf '%s' "$EV" | jq -e --arg k "claude:$TP-bob" '([.sightings[] | select(.session_key == $k)] | length == 1) and ([.sightings[] | select(.teammate == true)] | length == 1) and ([.sightings[] | select(.teammate == true and (.excerpt != null or .session_key != null))] | length == 0)' >/dev/null || fail "evidence leaked a teammate's sighting: $EV"
   # Approval is the owner's.
   LID=$(as "$TA" -f -X POST "$TB/api/lessons" -H 'Content-Type: application/json' -d "$(jq -n -c --arg p "$TP" '{project: $p, kind: "insight", title: "Alice-only insight about the cache warmer"}')" | jq -r .id)
   as "$TBOB" -f "$TB/api/recall?project=$TP&limit=50" | jq -e '[.lessons[] | select(.title | contains("Alice-only"))] | length == 0' >/dev/null || fail "bob sees alice's unapproved insight"
