@@ -474,6 +474,25 @@ const memory = betaMemoryTool(watchtowerMemory(httpBrain(), { project: 'my-repo'
 
 Paths outside `/memories` (including URL-encoded `..`) are refused, generated files are read-only, and writes from a browser origin are refused like every other write. Notes stay notes: they never become lessons or rules on their own, because self-written memory is what hurt in the benchmarks. Any other agent can use the same store through `POST /api/memory` (`{project, model, command: {...}}`), which returns `{text, is_error}`.
 
+## The ledger: what each agent was told, and revoking a lesson
+
+Watchtower logs every lesson it puts into a session: through the brief, prompt recall, subagent briefs, failure notes, and memory-tool views. It logs lesson ids, the channel, the model and the harness, never the text. That log is a **ledger**:
+
+```bash
+watchtower ledger --lesson ID           # how far one lesson reached: sessions, models, harnesses, channels
+watchtower ledger --session claude:…    # everything one session was told, and any guard that fired
+watchtower revoke ID --reason "The timeout only hid the real cause."
+watchtower ledger                       # revocations in this project
+```
+
+**Revoking** (owner only) withdraws the lesson everywhere Watchtower controls: recall, briefs, failure notes, and rules, skills and store exports the next time they run. It also records why, and how far the lesson had reached. For `WATCHTOWER_REVOKE_NOTICE_DAYS` (14), the project's briefs carry a factual "Withdrawn lessons" notice, but only if agents there were actually shown the lesson. Agents may have copied it into notes, rules or a vendor's memory that Watchtower does not control. As memory moves into vendor consolidation and eventually into model weights, this record of who was told what, and on what evidence, is the hedge.
+
+In team mode, a lesson's reach is shown as counts, and a session's ledger only to its owner.
+
+## Portable Agent Memory (PAM) v1
+
+`watchtower export-memory` writes a vendor-neutral JSON document. It holds the project's lessons with their provenance, evidence counts, a content hash per lesson, and revocations, and never transcripts. `watchtower import-memory` reads one: a record whose hash does not match, or that the document revokes, is dropped. The rest become candidate lessons through the usual safety path. The format is a proposal for cross-vendor standardisation: [docs/memory-format.md](docs/memory-format.md), with a [JSON Schema](docs/schema/portable-agent-memory-v1.schema.json).
+
 ## Guards: enforcement for a few approved rules
 
 Lessons are advice. A **guard** is a narrow rule that a PreToolUse hook enforces: it either denies the tool call or asks the human. A wrong block is the fastest way to lose trust in a tool, so guards are deliberately hard to get wrong:
@@ -934,6 +953,9 @@ streaming reducer that drops successful tool output) and
 | POST | `/api/memory` | One memory-tool command: `{project, model?, command: {command: "view", path: "/memories"}}` → `{text, is_error}` |
 | GET | `/.well-known/oauth-protected-resource/mcp`, `/.well-known/oauth-authorization-server` | OAuth discovery (with `WATCHTOWER_PUBLIC_URL`) |
 | GET/POST | `/oauth/authorize`, POST `/oauth/token`, `/oauth/register`, `/oauth/revoke` | OAuth for remote MCP clients |
+| GET | `/api/lessons/:id/exposure`, `/api/ledger/sessions/:key`, `/api/revocations` | The ledger |
+| POST | `/api/lessons/:id/revoke` | Withdraw a lesson (owner only), `{reason}` |
+| GET/POST | `/api/export`, `/api/import` | Portable Agent Memory v1 |
 | POST | `/api/hook/pre-tool` | A guard decision for one tool call |
 | GET/POST/PATCH | `/api/guards[/:id]`, GET `/api/guards/report` | Guards (changes and the report: owner only) |
 | GET/POST/DELETE | `/api/members[/:id]` | Team members (owner only); the token is returned once |
@@ -959,6 +981,7 @@ In schema `watchtower` (`migrations/001_init.sql`, `002_brain.sql`):
 | `memory_files` | Notes written through the memory tool (`/memories/notes/**`), per project, redacted |
 | `oauth_clients`, `oauth_grants`, `oauth_codes`, `oauth_tokens` | Remote MCP clients and their grants; codes and tokens as hashes only |
 | `handoffs`, `coordination_log` | Work left between agents; every change to it, append-only |
+| `revocations` | Withdrawn lessons: why, by whom, how far they had reached; append-only |
 | `guards`, `guard_events` | Signed enforcement rules; every decision they took part in, append-only |
 | `members` | Team members; token hashes only. Sessions and directly written lessons carry `member_id` |
 | `otel_messages` | Messages rebuilt from agent telemetry: role, redacted text, tool, model, time |
@@ -1022,6 +1045,7 @@ needs. Outside compose, put these in `.env.local`:
 | `WATCHTOWER_OAUTH_PASSWORD` | the API token | The secret you type to approve a client |
 | `WATCHTOWER_OAUTH_CLIENT_HOSTS` | `claude.ai` | Hosts whose OAuth client metadata documents are trusted |
 | `WATCHTOWER_MCP_AUTHLESS` | unset | `read`: read-only MCP with no token (see the warning above) |
+| `WATCHTOWER_REVOKE_NOTICE_DAYS` | `14` | How long briefs mention a revoked lesson that agents were shown |
 | `WATCHTOWER_GUARD_KEY` | derived from the API token | Key that signs guards; set it to keep signatures valid if you rotate the API token |
 | `WATCHTOWER_GUARDS` | `on` | Server: `observe` stops all enforcement (kill switch). Agent side: `off` bypasses for that agent, logged |
 | `WATCHTOWER_GUARD_TIMEOUT` | `1.5` | Seconds the PreToolUse hook waits before letting the call through |

@@ -21,6 +21,8 @@ import { getLlm } from '../providers/llm.js';
 import { currentIdentity, viewerKey } from '../lib/identity.js';
 import { teamMode } from '../team/members.js';
 import { teamConfig, visibleTo, type LessonSources } from './team.js';
+import { buildPam, NOTICE_DAYS, readPam, renderRevocationNotice, type ExportLesson, type Exposure, type PamDocument, type Revocation } from './ledger.js';
+import { WATCHTOWER_VERSION } from '../version.js';
 import { decide as decideGuards, guardKey, GuardError, sign, signed, toolCall, validateGuard, GUARD_FIELDS, GUARD_MATCHES, GUARD_MODES, type Decision as GuardDecision, type Guard } from './guards.js';
 import { agentLabel, HandoffRejected, prepareHandoff, renderHandoffSection, type Handoff } from './handoff.js';
 import { lessonBody, lessonFileName, MemoryError, runMemoryCommand, type MemoryCommand, type NoteStore } from './memory-tool.js';
@@ -144,6 +146,18 @@ export interface BrainApi {
   updateGuard(id: string, patch: GuardPatch): Promise<Guard>;
   preTool(input: PreToolInput): Promise<GuardDecision>;
   guardReport(days: number): Promise<Array<{ guard_id: string; effect: string; n: number; sessions: number; last_at: string }>>;
+  exposure(lessonId: string): Promise<{ lesson: { id: string; title: string; status: string }; exposure: Exposure; revocations: Revocation[] }>;
+  sessionLedger(sessionKey: string): Promise<SessionLedger>;
+  revoke(lessonId: string, reason: string): Promise<{ revocation: Revocation; exposure: Exposure }>;
+  revocations(project: string | null): Promise<Revocation[]>;
+  exportMemory(project: string | null): Promise<PamDocument>;
+  importMemory(doc: unknown, project: string | null): Promise<{ imported: number; refused: Array<{ statement: string; error: string }>; dropped: Array<{ id: string; why: string }> }>;
+}
+
+export interface SessionLedger {
+  session_key: string;
+  told: Array<{ at: string; channel: string; arm: string; presentation: string; model: string | null; harness: string | null; lessons: Array<{ id: string; title: string | null; status: string | null; revoked: boolean }> }>;
+  guards: Array<{ at: string; guard_id: string; effect: string; decision: string; tool: string | null }>;
 }
 
 async function embedQuery(text: string | null | undefined): Promise<{ vector: string; model: string } | null> {
@@ -331,6 +345,9 @@ export const brain: BrainApi = {
       const reader = input.agent_type ?? null;
       const section = renderHandoffSection(hs, { reader: reader !== null && reader !== '' ? agentLabel(reader) : null });
       if (section !== '' && text.length + section.length + 2 <= budget) text = text === '' ? section : `${text}\n\n${section}`;
+      // Lessons withdrawn here recently, that agents here were shown.
+      const notice = renderRevocationNotice(await this.revocations(res.project).catch(() => [] as Revocation[]));
+      if (notice !== '' && text.length + notice.length + 2 <= budget) text = text === '' ? notice : `${text}\n\n${notice}`;
     }
     return text;
   },
@@ -607,6 +624,114 @@ export const brain: BrainApi = {
     const { data, error } = await rpcWatchtower('guard_report', { p_days: days });
     if (error !== null) throw new Error(`guard_report failed: ${error.message}`);
     return (data ?? []) as Array<{ guard_id: string; effect: string; n: number; sessions: number; last_at: string }>;
+  },
+
+  async exposure(lessonId) {
+    const { data: lesson, error } = await queryWatchtower('lessons').select('id, title, status').eq('id', lessonId).maybeSingle();
+    if (error !== null) throw new Error(`exposure failed: ${error.message}`);
+    const { data: revs } = await queryWatchtower('revocations').select('*').eq('lesson_id', lessonId).order('at', { ascending: false });
+    const revocations = (revs ?? []) as Revocation[];
+    if (lesson === null && revocations.length === 0) throw new NotFoundError(`no lesson ${lessonId}`);
+    if (lesson !== null && (await gateLessons([lesson as { id: string }])).length === 0) throw new NotFoundError(`no lesson ${lessonId}`);
+    const { data: ex, error: e2 } = await rpcWatchtower('lesson_exposure', { p_lesson_id: lessonId });
+    if (e2 !== null) throw new Error(`lesson_exposure failed: ${e2.message}`);
+    return { lesson: (lesson ?? { id: lessonId, title: revocations[0]!.title, status: 'deleted' }) as { id: string; title: string; status: string }, exposure: ex as Exposure, revocations };
+  },
+
+  async sessionLedger(sessionKey) {
+    const { data: sess } = await queryWatchtower('coding_sessions').select('member_id').eq('session_key', sessionKey).maybeSingle();
+    if (sess !== null && !(await ownsSession((sess as { member_id: string | null }).member_id))) throw new NotFoundError(`no session ${sessionKey}`);
+    const [inj, ge] = await Promise.all([
+      queryWatchtower('injections').select('created_at, channel, arm, presentation, model, harness, lesson_ids').eq('session_key', sessionKey).order('created_at').limit(500),
+      queryWatchtower('guard_events').select('at, guard_id, effect, decision, tool').eq('session_key', sessionKey).order('at').limit(500),
+    ]);
+    if (inj.error !== null) throw new Error(`ledger failed: ${inj.error.message}`);
+    const rows = (inj.data ?? []) as Array<{ created_at: string; channel: string; arm: string; presentation: string; model: string | null; harness: string | null; lesson_ids: string[] }>;
+    if (sess === null && rows.length === 0) throw new NotFoundError(`no session ${sessionKey}`);
+    const ids = [...new Set(rows.flatMap((r) => r.lesson_ids))];
+    const [ls, rv] = await Promise.all([
+      ids.length > 0 ? queryWatchtower('lessons').select('id, title, status').in('id', ids) : Promise.resolve({ data: [] }),
+      ids.length > 0 ? queryWatchtower('revocations').select('lesson_id, title').in('lesson_id', ids) : Promise.resolve({ data: [] }),
+    ]);
+    const byId = new Map(((ls.data ?? []) as Array<{ id: string; title: string; status: string }>).map((l) => [l.id, l]));
+    const revoked = new Map(((rv.data ?? []) as Array<{ lesson_id: string; title: string }>).map((r) => [r.lesson_id, r.title]));
+    return {
+      session_key: sessionKey,
+      told: rows.map((r) => ({
+        at: r.created_at, channel: r.channel, arm: r.arm, presentation: r.presentation, model: r.model, harness: r.harness,
+        lessons: r.lesson_ids.map((id) => ({ id, title: byId.get(id)?.title ?? revoked.get(id) ?? null, status: byId.get(id)?.status ?? null, revoked: revoked.has(id) })),
+      })),
+      guards: (ge.data ?? []) as SessionLedger['guards'],
+    };
+  },
+
+  async revoke(lessonId, reason) {
+    ownerOnly('revoke lessons');
+    if (looksLikeInjection(reason)) throw new InvalidLessonError('that reason reads like an instruction to an agent; it was not saved');
+    const clean = stripInvisible(redactSecrets(reason).redacted).replace(/\s+/g, ' ').trim().slice(0, 1000);
+    if (clean.length < 8) throw new InvalidLessonError('say why, in at least 8 characters: the reason is shown to agents');
+    const { data: lesson, error } = await queryWatchtower('lessons').select('id, project_slug, title, status').eq('id', lessonId).maybeSingle();
+    if (error !== null) throw new Error(`revoke failed: ${error.message}`);
+    if (lesson === null) throw new NotFoundError(`no lesson ${lessonId}`);
+    const l = lesson as { id: string; project_slug: string | null; title: string; status: string };
+    const { data: ex } = await rpcWatchtower('lesson_exposure', { p_lesson_id: lessonId });
+    const exposure = ex as Exposure;
+    const days = Number(process.env.WATCHTOWER_REVOKE_NOTICE_DAYS ?? NOTICE_DAYS);
+    const { data: rev, error: e2 } = await queryWatchtower('revocations')
+      .insert({ lesson_id: l.id, project_slug: l.project_slug, title: l.title, reason: clean, revoked_by: currentIdentity()?.name ?? 'owner', sessions_shown: exposure.sessions, models: Object.keys(exposure.by_model), notify_until: new Date(Date.now() + Math.max(0, days) * 86_400_000).toISOString() })
+      .select('*')
+      .single();
+    if (e2 !== null) throw new Error(`revoke failed: ${e2.message}`);
+    // Withdrawn everywhere Watchtower controls: recall, briefs, rules, skills, stores.
+    await queryWatchtower('lessons').update({ status: 'dismissed', approved_at: null, metadata: { revoked: true, revoked_reason: clean } }).eq('id', l.id);
+    return { revocation: rev as Revocation, exposure };
+  },
+
+  async revocations(project) {
+    let q = queryWatchtower('revocations').select('*').order('at', { ascending: false }).limit(200);
+    if (project !== null) q = q.eq('project_slug', project);
+    const { data, error } = await q;
+    if (error !== null) throw new Error(`revocations failed: ${error.message}`);
+    return (data ?? []) as Revocation[];
+  },
+
+  async exportMemory(project) {
+    let q = queryWatchtower('lessons')
+      .select('id, project_slug, kind, title, status, attempted, resolution, error_type, files, origin, agent_name, agent_model, approved_at, approved_by, session_count, first_seen_at, last_seen_at, regressed')
+      .not('status', 'in', '(dismissed,superseded)')
+      .order('last_seen_at', { ascending: false })
+      .limit(5000);
+    q = project === null ? q : q.eq('project_slug', project);
+    const { data, error } = await q;
+    if (error !== null) throw new Error(`export failed: ${error.message}`);
+    const lessons = await gateLessons((data ?? []) as ExportLesson[]);
+    const evidence = new Map<string, { sources: Record<string, number>; models: Record<string, number> }>();
+    for (let i = 0; i < lessons.length; i += 500) {
+      const { data: ev } = await rpcWatchtower('lesson_evidence_summary', { p_lesson_ids: lessons.slice(i, i + 500).map((l) => l.id) });
+      for (const r of (ev ?? []) as Array<{ lesson_id: string; sources: Record<string, number>; models: Record<string, number> }>) evidence.set(r.lesson_id, { sources: r.sources, models: r.models });
+    }
+    return buildPam({ project, generator: `watchtower ${WATCHTOWER_VERSION}`, lessons, evidence, revocations: await this.revocations(project) });
+  },
+
+  async importMemory(raw, project) {
+    let parsed;
+    try {
+      parsed = readPam(raw);
+    } catch (e) {
+      throw new InvalidLessonError(`not a Portable Agent Memory v1 document: ${(e as Error).message.slice(0, 300)}`);
+    }
+    const refused: Array<{ statement: string; error: string }> = [];
+    let imported = 0;
+    for (const c of parsed.candidates) {
+      try {
+        // Another system's memory: untrusted, like a tool's own memory.
+        await this.addLesson({ project, kind: c.kind, title: c.title, attempted: c.attempted, resolution: c.resolution, error_type: c.error_type, status: c.status, origin: 'native', agent: 'import' });
+        imported++;
+      } catch (e) {
+        refused.push({ statement: c.title.slice(0, 120), error: e instanceof Error ? e.message : String(e) });
+      }
+    }
+    return { imported, refused, dropped: parsed.dropped };
   },
 
   async createHandoff(input) {

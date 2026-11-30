@@ -10,9 +10,10 @@
 
 import type { RecalledLesson, RecalledSession } from '../brain/brief.js';
 import type { FailureMode } from '../brain/failure.js';
-import type { BrainApi, FailureInput, GuardInput, GuardPatch, HandoffAction, HandoffInput, PreToolInput, IntentInput, LessonEvidence, LogEntry, MemoryInput, ProposalRow, LessonPatch, NewLesson, ProfileInput, RecallInput, TurnHit, TurnSearch } from '../brain/service.js';
+import type { BrainApi, FailureInput, GuardInput, GuardPatch, HandoffAction, HandoffInput, PreToolInput, IntentInput, LessonEvidence, LogEntry, MemoryInput, SessionLedger, ProposalRow, LessonPatch, NewLesson, ProfileInput, RecallInput, TurnHit, TurnSearch } from '../brain/service.js';
 import type { IntentPack } from '../brain/intent.js';
 import type { Handoff } from '../brain/handoff.js';
+import type { Exposure, PamDocument, Revocation } from '../brain/ledger.js';
 import type { Decision as GuardDecision, Guard } from '../brain/guards.js';
 import type { Skill } from '../brain/skills.js';
 import type { Digest } from '../brain/digest.js';
@@ -70,6 +71,12 @@ export function httpBrain(baseUrl = process.env.WATCHTOWER_URL ?? DEFAULT_WATCHT
     proposeConsolidation: (project: string | null) => call<{ proposals: ProposalRow[] }>('POST', '/api/consolidate', { project }).then((r) => r.proposals),
     proposals: (status: string) => call<{ proposals: ProposalRow[] }>('GET', `/api/proposals${qs({ status })}`).then((r) => r.proposals),
     decideProposal: (id: string, decision: 'apply' | 'reject') => call<{ id: string; status: string; kept?: string }>('POST', `/api/proposals/${encodeURIComponent(id)}/${decision}`, {}),
+    exposure: (id: string) => call<{ lesson: { id: string; title: string; status: string }; exposure: Exposure; revocations: Revocation[] }>('GET', `/api/lessons/${encodeURIComponent(id)}/exposure`),
+    sessionLedger: (key: string) => call<SessionLedger>('GET', `/api/ledger/sessions/${encodeURIComponent(key)}`),
+    revoke: (id: string, reason: string) => call<{ revocation: Revocation; exposure: Exposure }>('POST', `/api/lessons/${encodeURIComponent(id)}/revoke`, { reason }),
+    revocations: async (project: string | null) => (await call<{ revocations: Revocation[] }>('GET', `/api/revocations${project !== null ? `?project=${encodeURIComponent(project)}` : ''}`)).revocations,
+    exportMemory: (project: string | null) => call<PamDocument>('GET', `/api/export${project !== null ? `?project=${encodeURIComponent(project)}` : ''}`),
+    importMemory: (doc: unknown, project: string | null) => call<{ imported: number; refused: Array<{ statement: string; error: string }>; dropped: Array<{ id: string; why: string }> }>('POST', `/api/import${project !== null ? `?project=${encodeURIComponent(project)}` : ''}`, doc),
     guards: async (project?: string | null) => (await call<{ guards: Array<Guard & { verified: boolean }> }>('GET', `/api/guards${project ? `?project=${encodeURIComponent(project)}` : ''}`)).guards,
     createGuard: (i: GuardInput) => call<Guard>('POST', '/api/guards', i),
     updateGuard: (id: string, p: GuardPatch) => call<Guard>('PATCH', `/api/guards/${encodeURIComponent(id)}`, p),

@@ -29,6 +29,7 @@ import { GENERATED_MARKER, renderSkillFile, SKILL_DIRS } from '../brain/skills.j
 import { formatGuardOutput, formatHookOutput, HOOK_EVENTS, normalizeHookInput, PRE_COMPACT_NOTE, type HookEvent } from './hook.js';
 import { renderDigest } from '../brain/digest.js';
 import { renderHandoff, shortId } from '../brain/handoff.js';
+import { pamJsonSchema, renderExposure } from '../brain/ledger.js';
 import { TURN_CATEGORIES } from '../brain/classify.js';
 import { detectSource, parseExport, toPayloads, type ImportSource } from '../importers.js';
 import { httpBrain } from '../mcp/client.js';
@@ -725,6 +726,61 @@ async function cmdGuards(a: Args): Promise<void> {
   die(`unknown guards command: ${sub}`);
 }
 
+async function cmdLedger(a: Args): Promise<void> {
+  const api = httpBrain(BASE, TOKEN);
+  const lesson = flag(a, 'lesson');
+  const session = flag(a, 'session');
+  if (lesson !== undefined) {
+    const r = await api.exposure(lesson);
+    if (has(a, 'json')) return void process.stdout.write(`${JSON.stringify(r, null, 2)}\n`);
+    process.stdout.write(`${renderExposure(r.lesson.title, r.exposure)}\n`);
+    for (const v of r.revocations) process.stdout.write(`Revoked ${v.at.slice(0, 10)} by ${v.revoked_by}: ${v.reason} (it had reached ${v.sessions_shown} session${v.sessions_shown === 1 ? '' : 's'})\n`);
+    return;
+  }
+  if (session !== undefined) {
+    const r = await api.sessionLedger(session);
+    if (has(a, 'json')) return void process.stdout.write(`${JSON.stringify(r, null, 2)}\n`);
+    if (r.told.length === 0 && r.guards.length === 0) return void process.stdout.write('Watchtower told this session nothing.\n');
+    for (const t of r.told) {
+      process.stdout.write(`${t.at.slice(0, 16).replace('T', ' ')}  ${t.channel} ${t.arm === 'on' ? (t.presentation === 'index' ? 'pointers' : 'shown') : 'WITHHELD (control arm)'}${t.model !== null ? `  ${t.model}` : ''}\n`);
+      for (const l of t.lessons) process.stdout.write(`    [wt:${l.id.replace(/-/g, '').slice(0, 8)}] ${l.title ?? '(deleted)'}${l.revoked ? '  REVOKED' : l.status === 'dismissed' ? '  dismissed' : ''}\n`);
+    }
+    for (const g of r.guards) process.stdout.write(`${g.at.slice(0, 16).replace('T', ' ')}  guard [wt:g${g.guard_id.replace(/-/g, '').slice(0, 8)}] ${g.effect} (${g.tool ?? 'tool'})\n`);
+    return;
+  }
+  const rs = await api.revocations(currentProject(a));
+  if (rs.length === 0) return void process.stdout.write('No revocations. Use --lesson ID or --session KEY to see what agents were told.\n');
+  for (const v of rs) process.stdout.write(`${v.at.slice(0, 10)}  [wt:${v.lesson_id.replace(/-/g, '').slice(0, 8)}] ${v.title}\n    ${v.reason} (reached ${v.sessions_shown} sessions; models ${v.models.join(', ') || 'none'})\n`);
+}
+
+async function cmdRevoke(a: Args): Promise<void> {
+  const id = a._[1];
+  const reason = flag(a, 'reason');
+  if (id === undefined || reason === undefined) die('usage: watchtower revoke LESSON_ID --reason "why it is wrong"   (owner only; agents shown it are told it was withdrawn)');
+  const r = await httpBrain(BASE, TOKEN).revoke(id, reason);
+  process.stdout.write(`Revoked. ${r.exposure.sessions === 0 ? 'No session had been shown it.' : `It had been shown in ${r.exposure.sessions} session(s) on ${Object.keys(r.exposure.by_model).join(', ')}; briefs in this project will say it was withdrawn until ${r.revocation.notify_until.slice(0, 10)}.`}\nRe-run \`watchtower export-rules --write\`, \`export-skills --write\` and \`store publish\` where you use them, to remove it from files.\n`);
+}
+
+async function cmdExportMemory(a: Args): Promise<void> {
+  if (has(a, 'schema')) return void process.stdout.write(`${JSON.stringify(pamJsonSchema(), null, 2)}\n`);
+  const doc = await httpBrain(BASE, TOKEN).exportMemory(flag(a, 'project') === 'all' ? null : currentProject(a));
+  const out = `${JSON.stringify(doc, null, 2)}\n`;
+  const file = flag(a, 'out');
+  if (file !== undefined) {
+    writeFileSync(file, out, { mode: 0o600 });
+    process.stderr.write(`${doc.records.length} lessons and ${doc.revocations.length} revocations written to ${file}\n`);
+  } else process.stdout.write(out);
+}
+
+async function cmdImportMemory(a: Args): Promise<void> {
+  const file = a._[1];
+  if (file === undefined) die('usage: watchtower import-memory FILE.json [--project NAME]   (Portable Agent Memory v1)');
+  const r = await httpBrain(BASE, TOKEN).importMemory(JSON.parse(readFileSync(file, 'utf8')), currentProject(a));
+  process.stdout.write(`Imported ${r.imported} as candidate lessons (origin native: never in a rules file without approval).\n`);
+  for (const d of r.dropped) process.stdout.write(`  dropped ${d.id}: ${d.why}\n`);
+  for (const f of r.refused) process.stdout.write(`  refused "${f.statement}": ${f.error}\n`);
+}
+
 async function cmdConnections(a: Args): Promise<void> {
   const revoke = flag(a, 'revoke');
   const url = revoke !== undefined ? `${BASE}/api/oauth/grants/${encodeURIComponent(revoke)}` : `${BASE}/api/oauth/grants`;
@@ -845,6 +901,10 @@ const HELP = `watchtower ${WATCHTOWER_VERSION}
   store create|publish|ingest --store memstore_… [--project P] [--force] [--dry-run]   sync with a Managed Agents memory store (needs ANTHROPIC_API_KEY)
   members [list|add NAME|revoke ID]   team members, one token each (owner only)
   guards [list|add|mode ID observe|ask|deny|disable ID|enable ID|report|test \"cmd\"]   enforcement: owner-approved, signed rules a PreToolUse hook applies
+  ledger [--lesson ID | --session KEY]   what agents were told, on what evidence; revocations
+  revoke LESSON_ID --reason "why"   withdraw a lesson everywhere; agents shown it are told (owner only)
+  export-memory [--project NAME|all] [--out FILE] [--schema]   Portable Agent Memory v1 (docs/memory-format.md)
+  import-memory FILE [--project NAME]   import a PAM v1 document as candidate lessons
   connections [--revoke GRANT_ID] [--all] [--json]   remote MCP clients you approved (claude.ai, Desktop, Claude Code)
   forget SESSION_KEY --yes
   install-shell [--shell zsh|bash]
@@ -903,6 +963,14 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
     case 'guards':
     case 'guard':
       return cmdGuards(a);
+    case 'ledger':
+      return cmdLedger(a);
+    case 'revoke':
+      return cmdRevoke(a);
+    case 'export-memory':
+      return cmdExportMemory(a);
+    case 'import-memory':
+      return cmdImportMemory(a);
     case 'connections':
       return cmdConnections(a);
     case 'forget':

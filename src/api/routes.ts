@@ -236,6 +236,62 @@ export function brainRoutes(): Hono {
     }
   });
 
+  // The ledger: what each agent was told, and revocation.
+  api.get('/lessons/:id/exposure', async (c) => {
+    const id = c.req.param('id');
+    if (!z.uuid().safeParse(id).success) return c.json({ error: 'id must be a uuid' }, 400);
+    try {
+      return c.json(await brain.exposure(id));
+    } catch (err) {
+      return fail(c, err);
+    }
+  });
+
+  api.post('/lessons/:id/revoke', requireOwner, async (c) => {
+    const id = c.req.param('id');
+    if (!z.uuid().safeParse(id).success) return c.json({ error: 'id must be a uuid' }, 400);
+    const body = (await readJson(c)) as { reason?: unknown } | undefined;
+    if (typeof body?.reason !== 'string') return c.json({ error: 'reason is required' }, 400);
+    try {
+      return c.json(await brain.revoke(id, body.reason));
+    } catch (err) {
+      return fail(c, err);
+    }
+  });
+
+  api.get('/revocations', async (c) => {
+    try {
+      return c.json({ revocations: await brain.revocations(param(c, 'project')) });
+    } catch (err) {
+      return fail(c, err);
+    }
+  });
+
+  api.get('/ledger/sessions/:key', async (c) => {
+    try {
+      return c.json(await brain.sessionLedger(decodeURIComponent(c.req.param('key'))));
+    } catch (err) {
+      return fail(c, err);
+    }
+  });
+
+  // Portable Agent Memory v1 (docs/memory-format.md).
+  api.get('/export', async (c) => {
+    try {
+      return c.json(await brain.exportMemory(param(c, 'project')), 200, { 'Content-Disposition': 'attachment; filename="watchtower-memory.json"' });
+    } catch (err) {
+      return fail(c, err);
+    }
+  });
+
+  api.post('/import', async (c) => {
+    try {
+      return c.json(await brain.importMemory(await readJson(c), param(c, 'project')));
+    } catch (err) {
+      return fail(c, err);
+    }
+  });
+
   api.post('/handoffs', async (c) => {
     const parsed = HandoffInputSchema.safeParse(await readJson(c));
     if (!parsed.success) return c.json({ error: 'Validation failed', issues: z.treeifyError(parsed.error) }, 400);

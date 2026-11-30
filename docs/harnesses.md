@@ -6,7 +6,8 @@ Watchtower does not depend on any one agent. Every harness reaches it through th
 2. **Files in the repo.** `watchtower export-rules --write` (AGENTS.md and each tool's native rules file) and `watchtower export-skills --write` (Agent Skills).
 3. **Hooks**, through one vocabulary: `watchtower hook EVENT --harness NAME`. It reads the harness's hook JSON on stdin and prints Claude Code-style JSON (`--format claude`, the default) or plain text (`--format text`). If the server is slow or absent, it prints nothing and exits 0.
 4. **Capture**: the Stop hook (Claude Code), `watchtower sync` (Codex, Cursor, OpenCode, Grok, the terminal, Claude Code auto memory), `watchtower import` (chat exports), OpenTelemetry (`/v1/logs`, `/v1/traces`: any agent that exports OTLP/HTTP JSON), or a POST from anything.
-5. **Anthropic's memory tool**: `POST /api/memory`, or `watchtowerMemory()` with the SDK's `betaMemoryTool`.
+5. **Portable Agent Memory**: `watchtower export-memory` / `import-memory` ([memory-format.md](memory-format.md)), for any memory system that reads or writes it.
+6. **Anthropic's memory tool**: `POST /api/memory`, or `watchtowerMemory()` with the SDK's `betaMemoryTool`.
 
 ## The hook vocabulary
 
