@@ -13,7 +13,8 @@
 import { Hono, type Context } from 'hono';
 import { z } from 'zod';
 import { renderHandoff } from '../brain/handoff.js';
-import { brain, ConflictError, HandoffActionSchema, HandoffInputSchema, FailureInputSchema, IntentInputSchema, MemoryInputSchema, InvalidLessonError, LessonPatchSchema, NewLessonSchema, NotFoundError, ProfileInputSchema, TurnSearchSchema } from '../brain/service.js';
+import { requireOwner } from './auth.js';
+import { brain, ConflictError, ForbiddenError, RateLimitError, HandoffActionSchema, HandoffInputSchema, FailureInputSchema, IntentInputSchema, MemoryInputSchema, InvalidLessonError, LessonPatchSchema, NewLessonSchema, NotFoundError, ProfileInputSchema, TurnSearchSchema } from '../brain/service.js';
 import { TURN_CATEGORIES } from '../brain/classify.js';
 import { renderBrief } from '../brain/brief.js';
 import { renderDigest } from '../brain/digest.js';
@@ -40,6 +41,8 @@ function fail(c: Context, err: unknown): Response {
   if (err instanceof NotFoundError) return c.json({ error: err.message }, 404);
   if (err instanceof InvalidLessonError) return c.json({ error: err.message }, 422);
   if (err instanceof ConflictError) return c.json({ error: err.message }, 409);
+  if (err instanceof ForbiddenError) return c.json({ error: err.message }, 403);
+  if (err instanceof RateLimitError) return c.json({ error: err.message }, 429);
   const message = err instanceof Error ? err.message : String(err);
   logger.error({ path: c.req.path, error: message }, '[Watchtower/API] Request failed');
   return c.json({ error: 'Request failed', detail: message }, 500);
@@ -166,7 +169,7 @@ export function brainRoutes(): Hono {
     }
   });
 
-  api.post('/proposals/:id/:decision', async (c) => {
+  api.post('/proposals/:id/:decision', requireOwner, async (c) => {
     const id = c.req.param('id');
     const decision = c.req.param('decision');
     if (!z.uuid().safeParse(id).success) return c.json({ error: 'id must be a uuid' }, 400);
@@ -261,7 +264,7 @@ export function brainRoutes(): Hono {
     }
   });
 
-  api.post('/lessons/stale', async (c) => {
+  api.post('/lessons/stale', requireOwner, async (c) => {
     const parsed = z.object({ ids: z.array(z.uuid()).min(1).max(500), reason: z.string().min(3).max(300) }).safeParse(await readJson(c));
     if (!parsed.success) return c.json({ error: 'Validation failed', issues: z.treeifyError(parsed.error) }, 400);
     try {
@@ -365,7 +368,7 @@ export function brainRoutes(): Hono {
 
   // Setting a profile changes what every agent is shown: a human decision.
   // There is deliberately no MCP tool for it.
-  api.put('/gating/profiles', async (c) => {
+  api.put('/gating/profiles', requireOwner, async (c) => {
     const parsed = ProfileInputSchema.safeParse(await readJson(c));
     if (!parsed.success) return c.json({ error: 'Validation failed', issues: z.treeifyError(parsed.error) }, 400);
     try {

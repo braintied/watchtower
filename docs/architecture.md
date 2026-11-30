@@ -57,6 +57,8 @@ Fly.io) live in [README.md](../README.md). Agents:
 | Telemetry never replaces a richer capture | `store` in `src/otel/receiver.ts` skips sessions that already hold a transcript |
 | A remote client cannot write lessons unless the owner granted it | `mcpGuard` and the read-only server in `src/oauth/routes.ts`, `src/mcp/tools.ts` |
 | Two agents cannot claim the same handoff | `watchtower.transition_handoff` (row lock, one state change and its log entry per call) |
+| A teammate's lesson reaches you only on approval or two people's evidence | `gateLessons` in `src/brain/service.ts`, `visibleTo` in `src/brain/team.ts`, view `watchtower.lesson_sources` |
+| One person's sessions and turns are not readable by another | `viewer_owns` in `migrations/011_team.sql`, `ownsSession` in `src/brain/service.ts`, the webhook's ownership check |
 | Memory-tool paths stay under `/memories` | `safePath` in `src/brain/memory-tool.ts` |
 | Secrets are stripped before storage | `src/lib/redact.ts`, on ingest and on every lesson write |
 | A web page cannot write lessons | `rejectCrossOrigin` in `src/api/auth.ts` |

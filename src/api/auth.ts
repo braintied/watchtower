@@ -12,6 +12,7 @@
 
 import { timingSafeEqual } from 'node:crypto';
 import type { MiddlewareHandler } from 'hono';
+import { currentIdentity, OWNER, withIdentity } from '../lib/identity.js';
 
 function safeEqual(a: string, b: string): boolean {
   const ab = Buffer.from(a);
@@ -63,3 +64,34 @@ export function rejectCrossOrigin(extra: string | undefined): MiddlewareHandler 
     return c.json({ error: 'cross-origin requests are refused' }, 403);
   };
 }
+
+/**
+ * Bearer auth that also says who is calling (team scopes).
+ *
+ *  - WATCHTOWER_API_TOKEN: the owner.
+ *  - a member token (wtm_…, from `watchtower members add`): that member.
+ *  - no token configured and none sent: the owner (localhost default).
+ *
+ * The rest of the request runs with that identity (src/lib/identity.ts).
+ */
+export function identityAuth(token: string | undefined, lookup: (t: string) => Promise<{ id: string; name: string } | null>): MiddlewareHandler {
+  return async (c, next) => {
+    const header = c.req.header('authorization') ?? '';
+    const bearer = /^Bearer\s+(.+)$/i.exec(header)?.[1]?.trim() ?? '';
+    const noToken = token === undefined || token === '';
+    if (bearer !== '' && !noToken && safeEqual(bearer, token)) return withIdentity(OWNER, () => next());
+    if (bearer.startsWith('wtm_')) {
+      const m = await lookup(bearer).catch(() => null);
+      if (m !== null) return withIdentity({ kind: 'member', member_id: m.id, name: m.name }, () => next());
+    }
+    if (bearer === '' && noToken) return withIdentity(OWNER, () => next());
+    return c.json({ error: 'unauthorized' }, 401, { 'WWW-Authenticate': 'Bearer realm="watchtower"' });
+  };
+}
+
+/** Only the owner may do this (approve lessons, manage members, change gating). */
+export const requireOwner: MiddlewareHandler = async (c, next) => {
+  const id = currentIdentity();
+  if (id !== null && id.kind !== 'owner') return c.json({ error: 'only the owner (WATCHTOWER_API_TOKEN) can do this' }, 403);
+  return next();
+};

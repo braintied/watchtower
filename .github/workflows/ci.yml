@@ -64,7 +64,7 @@ jobs:
           WATCHTOWER_HOLDOUT: '0'
         run: |
           WATCHTOWER_FAILURE_RECALL=inform PORT=5004 nohup node dist/index.mjs > /tmp/wt5004.log 2>&1 &
-          WATCHTOWER_PUBLIC_URL=http://localhost:5005 WATCHTOWER_API_TOKEN=ci-oauth-owner-secret-1 PORT=5005 nohup node dist/index.mjs > /tmp/wt5005.log 2>&1 &
+          WATCHTOWER_MEMBER_DAILY_LESSONS=3 WATCHTOWER_PUBLIC_URL=http://localhost:5005 WATCHTOWER_API_TOKEN=ci-oauth-owner-secret-1 PORT=5005 nohup node dist/index.mjs > /tmp/wt5005.log 2>&1 &
           for p in 5004 5005; do for _ in $(seq 1 30); do curl -sf "http://localhost:$p/health" >/dev/null && break; sleep 1; done; done
       - name: Ingest, recall, brief, turns, MCP, CLI, board, OTLP, OAuth
         env:

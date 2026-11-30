@@ -18,6 +18,9 @@ import { proposeMerges, type ConsolidationLesson } from './consolidate.js';
 import { buildSkills, type Skill } from './skills.js';
 import { failureKey, failureMode, failureNote, type FailureLesson, type FailureMode } from './failure.js';
 import { getLlm } from '../providers/llm.js';
+import { currentIdentity, viewerKey } from '../lib/identity.js';
+import { teamMode } from '../team/members.js';
+import { teamConfig, visibleTo, type LessonSources } from './team.js';
 import { agentLabel, HandoffRejected, prepareHandoff, renderHandoffSection, type Handoff } from './handoff.js';
 import { lessonBody, lessonFileName, MemoryError, runMemoryCommand, type MemoryCommand, type NoteStore } from './memory-tool.js';
 import type { LessonCandidate } from './extract.js';
@@ -187,19 +190,46 @@ export async function recordLessons(
   return typeof data === 'number' ? data : safe.length;
 }
 
+/** In team mode, whose private data this request may read ('owner' or a member id); null in solo mode. */
+async function viewer(): Promise<string | null> {
+  return (await teamMode()) ? viewerKey(currentIdentity()) : null;
+}
+
+/** Team mode: drop lessons the evidence gate does not let this reader see. */
+async function gateLessons<T extends { id: string }>(rows: T[]): Promise<T[]> {
+  const v = await viewer();
+  if (v === null || rows.length === 0) return rows;
+  const { data, error } = await queryWatchtower('lesson_sources').select('lesson_id, sources, approved_at').in('lesson_id', rows.map((r) => r.id));
+  if (error !== null) throw new Error(`lesson sources failed: ${error.message}`);
+  const by = new Map(((data ?? []) as LessonSources[]).map((r) => [r.lesson_id, r]));
+  const { minSources } = teamConfig();
+  return rows.filter((r) => visibleTo(v, by.get(r.id), minSources));
+}
+
+/** Team mode: may this request read that session's content? */
+async function ownsSession(memberId: string | null): Promise<boolean> {
+  const v = await viewer();
+  return v === null || (v === 'owner' ? memberId === null : memberId === v);
+}
+
+export class RateLimitError extends Error {}
+export class ForbiddenError extends Error {}
+
 export const brain: BrainApi = {
   async recall(input) {
     const project = input.project ?? null;
     const tsquery = toTsQuery(input.query);
     const emb = await embedQuery(input.query);
     const limit = input.limit ?? 12;
+    const team = (await viewer()) !== null;
 
     const lessonsReq = rpcWatchtower('recall_lessons', {
       p_project_slug: project,
       p_tsquery: tsquery,
       p_query_embedding: emb?.vector ?? null,
       p_embedding_model: emb?.model ?? null,
-      p_limit: limit,
+      // The team gate drops some; ask for more so the page stays full.
+      p_limit: team ? Math.min(limit * 3, 100) : limit,
       p_include_global: true,
       p_include_resolved: input.include_resolved ?? true,
       p_files: input.files !== undefined && input.files.length > 0 ? normalizeFiles(input.files) : null,
@@ -218,11 +248,20 @@ export const brain: BrainApi = {
     const [lessonsRes, sessionsRes] = await Promise.all([lessonsReq, sessionsReq]);
     if (lessonsRes.error !== null) throw new Error(`recall_lessons failed: ${lessonsRes.error.message}`);
     if (sessionsRes !== null && sessionsRes.error !== null) throw new Error(`recall_sessions failed: ${sessionsRes.error.message}`);
-    return {
-      project,
-      lessons: (lessonsRes.data ?? []) as RecalledLesson[],
-      sessions: sessionsRes === null ? [] : ((sessionsRes.data ?? []) as RecalledSession[]),
-    };
+    let lessons = (lessonsRes.data ?? []) as RecalledLesson[];
+    let sessions = sessionsRes === null ? [] : ((sessionsRes.data ?? []) as RecalledSession[]);
+    if (team) {
+      lessons = (await gateLessons(lessons)).slice(0, limit);
+      // Session titles and summaries are the person's own.
+      if (sessions.length > 0) {
+        const { data } = await queryWatchtower('coding_sessions').select('session_key, member_id').in('session_key', sessions.map((x) => x.session_key));
+        const owner = new Map(((data ?? []) as Array<{ session_key: string; member_id: string | null }>).map((r) => [r.session_key, r.member_id]));
+        const keep: RecalledSession[] = [];
+        for (const x of sessions) if (await ownsSession(owner.get(x.session_key) ?? null)) keep.push(x);
+        sessions = keep;
+      }
+    }
+    return { project, lessons, sessions };
   },
 
   async brief(input) {
@@ -411,12 +450,12 @@ export const brain: BrainApi = {
     let otherProject = false;
     if (project !== null) {
       const { data } = await queryWatchtower('lessons').select(cols).eq('fingerprint', key.fingerprint).eq('project_slug', project).not('status', 'in', '(dismissed,superseded)').is('stale_at', null).limit(1);
-      lesson = ((data ?? []) as unknown as FailureLesson[])[0] ?? null;
+      lesson = (await gateLessons((data ?? []) as unknown as FailureLesson[]))[0] ?? null;
     }
     if (lesson === null) {
       // Toolchain knowledge: the same error in another repository, a solved one first.
       const { data } = await queryWatchtower('lessons').select(cols).eq('signature', key.signature).not('status', 'in', '(dismissed,superseded)').is('stale_at', null).order('session_count', { ascending: false }).limit(10);
-      const rows = (data ?? []) as unknown as FailureLesson[];
+      const rows = await gateLessons((data ?? []) as unknown as FailureLesson[]);
       lesson = rows.find((r) => r.resolution !== null) ?? rows[0] ?? null;
       otherProject = lesson !== null;
     }
@@ -554,7 +593,8 @@ export const brain: BrainApi = {
 
   async memory(input) {
     const project = input.project ?? null;
-    const store = noteStore(project ?? '');
+    // Notes are the writer's own: one person's agent cannot plant notes another's reads.
+    const store = noteStore(project ?? '', viewerKey(currentIdentity()));
     let lessonsCache: Promise<Array<{ file: string; body: string }>> | undefined;
     let briefCache: Promise<string> | undefined;
     const gen = {
@@ -577,6 +617,14 @@ export const brain: BrainApi = {
   },
 
   async addLesson(input) {
+    const who = currentIdentity();
+    const memberId = who?.kind === 'member' && who.member_id !== 'anonymous' ? who.member_id : null;
+    if (memberId !== null) {
+      // Per-person write limit: one person's agent cannot flood the team's lessons.
+      const since = new Date(Date.now() - 86_400_000).toISOString();
+      const { count } = await queryWatchtower('lessons').select('id', { count: 'exact', head: true }).eq('member_id', memberId).gte('first_seen_at', since);
+      if ((count ?? 0) >= teamConfig().dailyLessons) throw new RateLimitError(`daily lesson limit reached (${teamConfig().dailyLessons}); try again tomorrow or ask the owner`);
+    }
     if (looksLikeInjection(`${input.title}\n${input.resolution ?? ''}\n${input.attempted ?? ''}`)) {
       throw new InvalidLessonError('that text reads like an instruction to an agent, not a lesson; it was not saved');
     }
@@ -615,6 +663,7 @@ export const brain: BrainApi = {
     const { data, error } = await q.single();
     if (error !== null) throw new Error(`add lesson failed: ${error.message}`);
     const id = (data as { id: string }).id;
+    if (memberId !== null) await queryWatchtower('lessons').update({ member_id: memberId }).eq('id', id).is('member_id', null);
     if (input.agent !== undefined || input.model !== undefined) {
       // The first author keeps the credit.
       await queryWatchtower('lessons').update({ agent_name: agentLabel(input.agent), agent_model: input.model ?? null }).eq('id', id).is('agent_name', null);
@@ -644,7 +693,12 @@ export const brain: BrainApi = {
     }
     if (patch.note !== undefined) update.metadata = { note: stripInvisible(redactSecrets(patch.note).redacted) };
     // Approval for rules files is a human act: the MCP tool cannot send it.
-    if (patch.approved !== undefined) update.approved_at = patch.approved ? new Date().toISOString() : null;
+    if (patch.approved !== undefined) {
+      const who = currentIdentity();
+      if (who !== null && who.kind !== 'owner') throw new ForbiddenError('only the owner can approve lessons');
+      update.approved_at = patch.approved ? new Date().toISOString() : null;
+      update.approved_by = patch.approved ? (who?.name ?? 'owner') : null;
+    }
     const { data, error } = await queryWatchtower('lessons').update(update).eq('id', id).select('id, status').maybeSingle();
     if (error !== null) throw new Error(`update lesson failed: ${error.message}`);
     if (data === null) throw new NotFoundError(`no lesson ${id}`);
@@ -653,12 +707,14 @@ export const brain: BrainApi = {
 
   async getSession(key) {
     const { data, error } = await queryWatchtower('coding_sessions')
-      .select('id, session_key, project_slug, source, title, ai_summary, category, decisions, files_touched, tools_used, message_count, duration_minutes, session_started_at, session_ended_at, created_at, metadata->raw_content')
+      .select('id, session_key, project_slug, source, title, ai_summary, category, decisions, files_touched, tools_used, message_count, duration_minutes, session_started_at, session_ended_at, created_at, member_id, metadata->raw_content')
       .eq('session_key', key)
       .maybeSingle();
     if (error !== null) throw new Error(`get session failed: ${error.message}`);
     if (data === null) return null;
-    const row = data as Record<string, unknown>;
+    const { member_id, ...row } = data as Record<string, unknown>;
+    // Someone else's session reads as absent: its existence is theirs too.
+    if (!(await ownsSession((member_id as string | null) ?? null))) return null;
     const { data: lessons } = await queryWatchtower('lesson_sightings')
       .select('status, lessons(id, kind, title, resolution, status, session_count)')
       .eq('session_id', row.id as string);
@@ -681,18 +737,24 @@ export const brain: BrainApi = {
       p_role: input.role ?? null,
       p_since: input.since ?? null,
       p_limit: input.limit ?? 50,
+      p_viewer: await viewer(),
     });
     if (error !== null) throw new Error(`search_turns failed: ${error.message}`);
     return (data ?? []) as TurnHit[];
   },
 
   async turnStats(project, days) {
-    const { data, error } = await rpcWatchtower('turn_stats', { p_project_slug: project, p_days: days });
+    const { data, error } = await rpcWatchtower('turn_stats', { p_project_slug: project, p_days: days, p_viewer: await viewer() });
     if (error !== null) throw new Error(`turn_stats failed: ${error.message}`);
     return (data ?? []) as Array<{ category: string; turns: number; sessions: number; last_at: string }>;
   },
 
   async relabelTurn(id, category) {
+    if ((await viewer()) !== null) {
+      const { data: t } = await queryWatchtower('turns').select('session:coding_sessions(member_id)').eq('id', id).maybeSingle();
+      const m = (t as { session?: { member_id: string | null } } | null)?.session;
+      if (m === undefined || !(await ownsSession(m.member_id))) throw new NotFoundError(`no turn ${id}`);
+    }
     const { data, error } = await queryWatchtower('turns')
       .update({ category, categories: [category], confidence: 1, classified_by: 'human' })
       .eq('id', id)
@@ -704,6 +766,10 @@ export const brain: BrainApi = {
   },
 
   async forgetSession(key) {
+    if ((await viewer()) !== null) {
+      const { data: row } = await queryWatchtower('coding_sessions').select('member_id').eq('session_key', key).maybeSingle();
+      if (row === null || !(await ownsSession((row as { member_id: string | null }).member_id))) throw new NotFoundError(`no session ${key}`);
+    }
     const { data, error } = await rpcWatchtower('forget_session', { p_session_key: key });
     if (error !== null) throw new Error(`forget_session failed: ${error.message}`);
     const res = (data ?? { found: false }) as Record<string, unknown>;
@@ -712,7 +778,7 @@ export const brain: BrainApi = {
   },
 
   async digest(project, days) {
-    const { data, error } = await rpcWatchtower('digest', { p_project_slug: project, p_days: days });
+    const { data, error } = await rpcWatchtower('digest', { p_project_slug: project, p_days: days, p_viewer: await viewer() });
     if (error !== null) throw new Error(`digest failed: ${error.message}`);
     return data as Digest;
   },
@@ -804,30 +870,30 @@ export const MemoryInputSchema = z.object({
 });
 export type MemoryInput = z.infer<typeof MemoryInputSchema>;
 
-function noteStore(project: string): NoteStore {
+function noteStore(project: string, member: string): NoteStore {
   const t = () => queryWatchtower('memory_files');
   return {
     async list() {
-      const { data, error } = await t().select('path, content').eq('project_slug', project).order('path').limit(500);
+      const { data, error } = await t().select('path, content').eq('project_slug', project).eq('member_key', member).order('path').limit(500);
       if (error !== null) throw new Error(`memory list failed: ${error.message}`);
       return ((data ?? []) as Array<{ path: string; content: string }>).map((r) => ({ path: r.path, bytes: Buffer.byteLength(r.content, 'utf8') }));
     },
     async get(path) {
-      const { data, error } = await t().select('content').eq('project_slug', project).eq('path', path).maybeSingle();
+      const { data, error } = await t().select('content').eq('project_slug', project).eq('member_key', member).eq('path', path).maybeSingle();
       if (error !== null) throw new Error(`memory read failed: ${error.message}`);
       return (data as { content: string } | null)?.content ?? null;
     },
     async put(path, content) {
-      const { error } = await t().upsert({ project_slug: project, path, content }, { onConflict: 'project_slug,path' });
+      const { error } = await t().upsert({ project_slug: project, member_key: member, path, content }, { onConflict: 'project_slug,member_key,path' });
       if (error !== null) throw new Error(`memory write failed: ${error.message}`);
     },
     async remove(path) {
-      const { data: a } = await t().delete().eq('project_slug', project).eq('path', path).select('id');
-      const { data: b } = await t().delete().eq('project_slug', project).like('path', `${path.replace(/[%_]/g, '\\$&')}/%`).select('id');
+      const { data: a } = await t().delete().eq('project_slug', project).eq('member_key', member).eq('path', path).select('id');
+      const { data: b } = await t().delete().eq('project_slug', project).eq('member_key', member).like('path', `${path.replace(/[%_]/g, '\\$&')}/%`).select('id');
       return (a ?? []).length + (b ?? []).length;
     },
     async move(from, to) {
-      const { data, error } = await t().select('id, path').eq('project_slug', project);
+      const { data, error } = await t().select('id, path').eq('project_slug', project).eq('member_key', member);
       if (error !== null) throw new Error(`memory rename failed: ${error.message}`);
       for (const r of (data ?? []) as Array<{ id: string; path: string }>) {
         if (r.path !== from && !r.path.startsWith(`${from}/`)) continue;
@@ -893,6 +959,9 @@ async function loadLastSession(project: string, excludeKey: string | null): Prom
     .order('created_at', { ascending: false })
     .limit(1);
   if (excludeKey !== null) q = q.neq('session_key', excludeKey);
+  // Team mode: your own last session, not a teammate's.
+  const v = await viewer();
+  if (v !== null) q = v === 'owner' ? q.is('member_id', null) : q.eq('member_id', v);
   const { data } = await q;
   const s = ((data ?? []) as Array<{ id: string; session_key: string; source: string; files_touched: string[] | null; session_started_at: string | null; created_at: string }>)[0];
   if (s === undefined) return null;

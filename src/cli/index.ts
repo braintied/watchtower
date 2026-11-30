@@ -618,6 +618,32 @@ async function cmdStore(a: Args): Promise<void> {
   for (const f of r.refused) process.stdout.write(`  refused ${f.path}: ${f.error}\n`);
 }
 
+async function cmdMembers(a: Args): Promise<void> {
+  const sub = a._[1] ?? 'list';
+  const call = async (method: string, p: string, body?: unknown) => {
+    const res = await fetch(`${BASE}${p}`, { method, headers: headers(), body: body === undefined ? undefined : JSON.stringify(body) });
+    if (!res.ok) die(`${res.status} ${(await res.text()).slice(0, 300)}`);
+    return res.json() as Promise<Record<string, unknown>>;
+  };
+  if (sub === 'add') {
+    const name = a._.slice(2).join(' ').trim() || flag(a, 'name');
+    if (name === undefined || name === '') die('usage: watchtower members add NAME');
+    const m = await call('POST', '/api/members', { name });
+    process.stdout.write(`${m.id}  ${m.name}\n\nTheir token (shown once; give it to them privately):\n\n  ${m.token}\n\nThey set WATCHTOWER_API_TOKEN to it in their hooks, CLI and MCP client.\n`);
+    return;
+  }
+  if (sub === 'revoke') {
+    const id = a._[2];
+    if (id === undefined) die('usage: watchtower members revoke ID');
+    process.stdout.write(`${JSON.stringify(await call('DELETE', `/api/members/${encodeURIComponent(id)}`))}\n`);
+    return;
+  }
+  const r = (await call('GET', '/api/members')) as { members: Array<{ id: string; name: string; created_at: string; last_used_at: string | null; revoked_at: string | null }> };
+  if (has(a, 'json')) return void process.stdout.write(`${JSON.stringify(r, null, 2)}\n`);
+  if (r.members.length === 0) return void process.stdout.write('No members: this server is in solo mode.\n');
+  for (const m of r.members) process.stdout.write(`${m.id}  ${m.name}  since ${m.created_at.slice(0, 10)}  last used ${m.last_used_at?.slice(0, 16).replace('T', ' ') ?? 'never'}${m.revoked_at !== null ? '  (revoked)' : ''}\n`);
+}
+
 async function cmdConnections(a: Args): Promise<void> {
   const revoke = flag(a, 'revoke');
   const url = revoke !== undefined ? `${BASE}/api/oauth/grants/${encodeURIComponent(revoke)}` : `${BASE}/api/oauth/grants`;
@@ -736,6 +762,7 @@ const HELP = `watchtower ${WATCHTOWER_VERSION}
   check [--project NAME] [--dir PATH] [--apply]   find lessons about files that no longer exist
   handoff [list|show ID|create|claim ID|release ID|done ID|cancel ID|note ID|log] [--project NAME] [--title T --summary S --next "a;b" --to AGENT] [--text T]   work left between agents
   store create|publish|ingest --store memstore_… [--project P] [--force] [--dry-run]   sync with a Managed Agents memory store (needs ANTHROPIC_API_KEY)
+  members [list|add NAME|revoke ID]   team members, one token each (owner only)
   connections [--revoke GRANT_ID] [--all] [--json]   remote MCP clients you approved (claude.ai, Desktop, Claude Code)
   forget SESSION_KEY --yes
   install-shell [--shell zsh|bash]
@@ -789,6 +816,8 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
       return cmdHandoff(a);
     case 'store':
       return cmdStore(a);
+    case 'members':
+      return cmdMembers(a);
     case 'connections':
       return cmdConnections(a);
     case 'forget':

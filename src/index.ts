@@ -19,7 +19,8 @@ import { createRetention } from './inngest/retention.js';
 import { handleSessionWebhook } from './webhook/session.js';
 import { handleSessionStartWebhook } from './webhook/session-start.js';
 import { brainRoutes } from './api/routes.js';
-import { bearerAuth, rejectCrossOrigin } from './api/auth.js';
+import { identityAuth, rejectCrossOrigin, requireOwner } from './api/auth.js';
+import { addMember, listMembers, memberForToken, revokeMember } from './team/members.js';
 import { otlpHandler } from './otel/receiver.js';
 import { oauthConfig } from './oauth/core.js';
 import { mcpGuard, oauthRoutes } from './oauth/routes.js';
@@ -37,7 +38,7 @@ assertDbConfigured();
 
 const app = new Hono();
 const token = process.env.WATCHTOWER_API_TOKEN;
-const auth = bearerAuth(token);
+const auth = identityAuth(token, memberForToken);
 
 // Before every route but /health: a web page must not be able to write
 // lessons into your agents' context (see rejectCrossOrigin).
@@ -89,11 +90,29 @@ app.use('/api/*', async (c, next) => (c.req.path.startsWith('/api/inngest') ? ne
 app.route('/api', brainRoutes());
 
 // Connected OAuth clients: list and revoke (static token only, like all /api).
+app.use('/api/oauth/*', requireOwner);
 app.get('/api/oauth/grants', async (c) => c.json({ grants: await listGrants() }));
 app.delete('/api/oauth/grants/:id', async (c) => {
   const id = c.req.param('id');
   if (!/^[0-9a-f-]{36}$/i.test(id)) return c.json({ error: 'id must be a uuid' }, 400);
   return (await revokeGrant(id)) ? c.json({ id, revoked: true }) : c.json({ error: 'no active grant with that id' }, 404);
+});
+
+// Team members (owner only). A member's token is shown once, at creation.
+app.use('/api/members', requireOwner);
+app.use('/api/members/*', requireOwner);
+app.get('/api/members', async (c) => c.json({ members: await listMembers() }));
+app.post('/api/members', async (c) => {
+  if (token === undefined || token === '') return c.json({ error: 'set WATCHTOWER_API_TOKEN before adding members: without it, anyone who reaches the server is the owner' }, 409);
+  const body = (await c.req.json().catch(() => ({}))) as { name?: unknown };
+  if (typeof body.name !== 'string' || body.name.trim() === '') return c.json({ error: 'name is required' }, 400);
+  const r = await addMember(body.name);
+  return c.json({ ...r.member, token: r.token }, 201, { 'Cache-Control': 'no-store' });
+});
+app.delete('/api/members/:id', async (c) => {
+  const id = c.req.param('id');
+  if (!/^[0-9a-f-]{36}$/i.test(id)) return c.json({ error: 'id must be a uuid' }, 400);
+  return (await revokeMember(id)) ? c.json({ id, revoked: true }) : c.json({ error: 'no active member with that id' }, 404);
 });
 
 // MCP over Streamable HTTP, stateless: one server instance per request.
@@ -109,7 +128,7 @@ if (oauth !== null) {
   logger.info({ resource: `${oauth.publicUrl}/mcp` }, '[Watchtower] remote MCP with OAuth enabled');
 }
 if (authless === 'read') logger.warn({}, '[Watchtower] WATCHTOWER_MCP_AUTHLESS=read: anyone who can reach /mcp can read your history');
-app.use('/mcp', mcpGuard({ token, oauth, authless }));
+app.use('/mcp', mcpGuard({ token, oauth, authless, lookup: memberForToken }));
 app.all('/mcp', (c) => (c.get('mcpAccess' as never) === 'read' ? mcpRead : mcpFull).fetch(c.req.raw));
 
 // The board. Static assets carry no data; the page reads the API with the

@@ -32,6 +32,7 @@ import {
 } from './core.js';
 import * as store from './store.js';
 import { randomUUID } from 'node:crypto';
+import { OWNER, withIdentity } from '../lib/identity.js';
 
 const NO_STORE = { 'Cache-Control': 'no-store', Pragma: 'no-cache' };
 const PAGE_HEADERS = {
@@ -233,7 +234,7 @@ export type McpAccess = 'full' | 'read' | 'write';
  *  - no token configured at all: everything (localhost default)
  *  - WATCHTOWER_MCP_AUTHLESS=read and no Authorization header: read-only
  */
-export function mcpGuard(opts: { token: string | undefined; oauth: OAuthConfig | null; authless: 'read' | 'off' }): MiddlewareHandler {
+export function mcpGuard(opts: { token: string | undefined; oauth: OAuthConfig | null; authless: 'read' | 'off'; lookup?: (t: string) => Promise<{ id: string; name: string } | null> }): MiddlewareHandler {
   const lastTouch = new Map<string, number>();
   return async (c, next) => {
     const header = c.req.header('authorization') ?? '';
@@ -244,7 +245,13 @@ export function mcpGuard(opts: { token: string | undefined; oauth: OAuthConfig |
     const noToken = opts.token === undefined || opts.token === '';
     if (bearer !== '' && !noToken && safeEqual(bearer, opts.token!)) {
       c.set('mcpAccess' as never, 'full' as never);
-      return next();
+      return withIdentity(OWNER, () => next());
+    }
+    if (bearer.startsWith('wtm_') && opts.lookup !== undefined) {
+      const m = await opts.lookup(bearer).catch(() => null);
+      if (m === null) return deny('invalid_token');
+      c.set('mcpAccess' as never, 'full' as never);
+      return withIdentity({ kind: 'member', member_id: m.id, name: m.name }, () => next());
     }
     if (bearer !== '' && opts.oauth !== null && bearer.startsWith('wta_')) {
       const row = await store.findToken(bearer).catch(() => null);
@@ -255,15 +262,17 @@ export function mcpGuard(opts: { token: string | undefined; oauth: OAuthConfig |
         void store.touchGrant(row.grant_id).catch(() => undefined);
       }
       c.set('mcpAccess' as never, (row.grant.scope.includes('watchtower:write') ? 'write' : 'read') as never);
-      return next();
+      // A grant is the owner's approval, so it acts as the owner.
+      return withIdentity(OWNER, () => next());
     }
     if (bearer === '' && noToken && opts.oauth === null) {
       c.set('mcpAccess' as never, 'full' as never);
-      return next();
+      return withIdentity(OWNER, () => next());
     }
     if (header === '' && opts.authless === 'read') {
       c.set('mcpAccess' as never, 'read' as never);
-      return next();
+      // Anonymous owns no sessions: in team mode it reads shared lessons, never anyone's history.
+      return withIdentity({ kind: 'member', member_id: 'anonymous', name: 'anonymous' }, () => next());
     }
     return deny(bearer !== '' ? 'invalid_token' : undefined);
   };

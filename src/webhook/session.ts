@@ -19,6 +19,8 @@ import { inngest } from '../inngest/client.js';
 import { logger } from '../lib/logger.js';
 import { redactSecrets } from '../lib/redact.js';
 import { CODING_SESSION_SOURCES } from '../types.js';
+import { currentIdentity } from '../lib/identity.js';
+import { teamMode } from '../team/members.js';
 
 // =============================================================================
 // SCHEMA
@@ -235,6 +237,17 @@ export async function handleSessionWebhook(c: Context): Promise<Response> {
     ? createHash('sha256').update(rawForHash).digest('hex')
     : null;
   if (contentHash !== null) insertPayload.content_hash = contentHash;
+
+  // Team scopes: the session belongs to whoever captured it, and one
+  // person cannot overwrite another's session by reusing its key.
+  const who = currentIdentity();
+  const callerMember = who?.kind === 'member' ? who.member_id : null;
+  if (await teamMode()) {
+    const { data: existing } = await queryWatchtower('coding_sessions').select('member_id').eq('session_key', body.session_key).maybeSingle();
+    const owner = (existing as { member_id: string | null } | null)?.member_id ?? null;
+    if (existing !== null && owner !== callerMember) return c.json({ error: 'that session belongs to someone else' }, 403);
+  }
+  insertPayload.member_id = callerMember;
 
   // Upsert by session_key. Claude Code fires Stop at the end of every
   // turn, and SessionStart may have written the row first, so a plain

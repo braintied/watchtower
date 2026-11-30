@@ -14,6 +14,7 @@
 import { z } from 'zod';
 import type { Context } from 'hono';
 import { brain } from '../brain/service.js';
+import { currentIdentity } from '../lib/identity.js';
 import { queryWatchtower } from '../lib/db.js';
 import { logger } from '../lib/logger.js';
 import { CODING_SESSION_SOURCES } from '../types.js';
@@ -65,6 +66,10 @@ export async function handleSessionStartWebhook(c: Context): Promise<Response> {
         project_slug: project,
         session_started_at: body.started_at,
         model: body.model ?? null,
+        member_id: (() => {
+          const who = currentIdentity();
+          return who?.kind === 'member' ? who.member_id : null;
+        })(),
         metadata: { status: 'active', directory: body.directory, project_slug: project, branch: body.branch },
       },
       { onConflict: 'session_key', ignoreDuplicates: true },

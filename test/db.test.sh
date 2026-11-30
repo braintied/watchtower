@@ -528,6 +528,56 @@ curl -sS -f "${AUTH[@]}" -X DELETE "$B/api/sessions/claude:$HP-a" >/dev/null
 [ "$(curl -s -o /dev/null -w '%{http_code}' "${AUTH[@]}" "$B/api/handoffs/$HID")" = 404 ] || fail "forget left the handoff behind"
 pass "handoffs: one record per task, atomic claims, append-only log, in the brief and addressed to subagents, MCP and CLI, attribution, forgotten with their session"
 
+# Team scopes (on the server with an owner token; WATCHTOWER_MEMBER_DAILY_LESSONS=3 there).
+if [ -n "${WATCHTOWER_OAUTH_URL:-}" ] && [ -n "${WATCHTOWER_OAUTH_SECRET:-}" ]; then
+  TB="$WATCHTOWER_OAUTH_URL"; OWN=(-H "Authorization: Bearer $WATCHTOWER_OAUTH_SECRET")
+  TP="team$(head -c 4000 /dev/urandom | tr -dc 'a-z' | head -c 8)"
+  ERRWORD="teamerr$(head -c 4000 /dev/urandom | tr -dc 'a-z' | head -c 8)"
+  SECRETIDEA="secretidea$(head -c 4000 /dev/urandom | tr -dc 'a-z' | head -c 8)"
+  TA=$(curl -sS -f "${OWN[@]}" -X POST "$TB/api/members" -H 'Content-Type: application/json' -d '{"name":"alice"}' | jq -r .token)
+  TBOB=$(curl -sS -f "${OWN[@]}" -X POST "$TB/api/members" -H 'Content-Type: application/json' -d '{"name":"bob"}' | jq -r .token)
+  AID=$(curl -sS -f "${OWN[@]}" "$TB/api/members" | jq -r '[.members[] | select(.name == "alice" and .revoked_at == null)][-1].id')
+  BID=$(curl -sS -f "${OWN[@]}" "$TB/api/members" | jq -r '[.members[] | select(.name == "bob" and .revoked_at == null)][-1].id')
+  cleanup_team() { for id in "$AID" "$BID"; do curl -s -o /dev/null "${OWN[@]}" -X DELETE "$TB/api/members/$id"; done; }
+  trap cleanup_team EXIT
+  as() { local tok="$1"; shift; curl -sS -H "Authorization: Bearer $tok" "$@"; }
+  sess() { jq -n -c --arg k "$1" --arg p "$TP" --arg e "$ERRWORD" --arg i "$SECRETIDEA" '{session_key: $k, source: "claude_code", project_slug: $p, metadata: {raw_content: ("[user] What if we tried a " + $i + " for the cache?\n[tool:Bash] npm run build\n[tool_error:Bash] Error: Cannot find module " + $e + "\n    at /r/index.ts:1:1\n[tool:Bash] npm i " + $e + "\n[tool:Bash] npm run build\n[assistant] Builds now.")}}'; }
+  as "$TA" -f -X POST "$TB/webhooks/session" -H 'Content-Type: application/json' -d "$(sess "claude:$TP-alice")" >/dev/null
+  seen() { as "$1" -f "$TB/api/recall?project=$TP&limit=50" | jq -e --arg e "$ERRWORD" '[.lessons[] | select(.title | contains($e))] | length >= 1' >/dev/null; }
+  seen "$TA" || fail "alice does not see her own lesson"
+  seen "$TBOB" && fail "bob sees a lesson only alice's sessions back"
+  # Private data stays with its owner.
+  [ "$(as "$TBOB" -s -o /dev/null -w '%{http_code}' "$TB/api/sessions/claude:$TP-alice")" = 404 ] || fail "bob read alice's session"
+  as "$TA" -f "$TB/api/sessions/claude:$TP-alice" | jq -e '.session_key != null' >/dev/null || fail "alice cannot read her session"
+  as "$TA" -f "$TB/api/turns?q=$SECRETIDEA" | jq -e '(.turns // .) | length >= 1' >/dev/null || fail "alice cannot search her turns"
+  as "$TBOB" -f "$TB/api/turns?q=$SECRETIDEA" | jq -e '(.turns // .) | length == 0' >/dev/null || fail "bob found alice's turns"
+  as "$TBOB" -f "$TB/api/digest?project=$TP&days=7" | grep -q "$SECRETIDEA" && fail "bob's digest shows alice's idea"
+  as "$TA" -f "$TB/api/digest?project=$TP&days=7" | grep -q "$SECRETIDEA" || fail "alice's digest lacks her idea"
+  [ "$(as "$TBOB" -s -o /dev/null -w '%{http_code}' -X DELETE "$TB/api/sessions/claude:$TP-alice")" = 404 ] || fail "bob deleted alice's session"
+  [ "$(as "$TBOB" -s -o /dev/null -w '%{http_code}' -X POST "$TB/webhooks/session" -H 'Content-Type: application/json' -d "$(sess "claude:$TP-alice")")" = 403 ] || fail "bob overwrote alice's session"
+  # A second person's evidence opens it to the team.
+  as "$TBOB" -f -X POST "$TB/webhooks/session" -H 'Content-Type: application/json' -d "$(sess "claude:$TP-bob")" >/dev/null
+  seen "$TBOB" || fail "bob does not see a lesson two people back"
+  # Approval is the owner's.
+  LID=$(as "$TA" -f -X POST "$TB/api/lessons" -H 'Content-Type: application/json' -d "$(jq -n -c --arg p "$TP" '{project: $p, kind: "insight", title: "Alice-only insight about the cache warmer"}')" | jq -r .id)
+  as "$TBOB" -f "$TB/api/recall?project=$TP&limit=50" | jq -e '[.lessons[] | select(.title | contains("Alice-only"))] | length == 0' >/dev/null || fail "bob sees alice's unapproved insight"
+  [ "$(as "$TBOB" -s -o /dev/null -w '%{http_code}' -X PATCH "$TB/api/lessons/$LID" -H 'Content-Type: application/json' -d '{"approved":true}')" = 403 ] || fail "a member approved a lesson"
+  curl -sS -f "${OWN[@]}" -X PATCH "$TB/api/lessons/$LID" -H 'Content-Type: application/json' -d '{"approved":true}' >/dev/null
+  as "$TBOB" -f "$TB/api/recall?project=$TP&limit=50" | jq -e '[.lessons[] | select(.title | contains("Alice-only"))] | length == 1' >/dev/null || fail "approved lesson not shared"
+  [ "$(as "$TBOB" -s -o /dev/null -w '%{http_code}' "$TB/api/members")" = 403 ] || fail "a member listed members"
+  # Per-person daily write limit (3 on this server; alice already wrote 1).
+  for i in one two; do as "$TA" -f -X POST "$TB/api/lessons" -H 'Content-Type: application/json' -d "$(jq -n -c --arg p "$TP" --arg i "$i" '{project: $p, kind: "insight", title: ("Alice limit test insight number " + $i)}')" >/dev/null || fail "write $i under the limit"; done
+  [ "$(as "$TA" -s -o /dev/null -w '%{http_code}' -X POST "$TB/api/lessons" -H 'Content-Type: application/json' -d "$(jq -n -c --arg p "$TP" '{project: $p, kind: "insight", title: "Alice limit test insight number four"}')")" = 429 ] || fail "daily lesson limit not enforced"
+  # Memory-tool notes are per person.
+  as "$TA" -f -X POST "$TB/api/memory" -H 'Content-Type: application/json' -d "$(jq -n -c --arg p "$TP" '{project: $p, command: {command: "create", path: "/memories/notes/alice.md", file_text: "Alice private note about the cache"}}')" >/dev/null
+  as "$TBOB" -f -X POST "$TB/api/memory" -H 'Content-Type: application/json' -d "$(jq -n -c --arg p "$TP" '{project: $p, command: {command: "view", path: "/memories/notes/alice.md"}}')" | jq -e '.is_error' >/dev/null || fail "bob read alice's note"
+  # Revoking a member cuts them off (after the short cache).
+  curl -sS -f "${OWN[@]}" -X DELETE "$TB/api/members/$BID" >/dev/null
+  [ "$(as "$TBOB" -s -o /dev/null -w '%{http_code}' "$TB/api/stats")" = 401 ] || fail "revoked member still works"
+  cleanup_team; trap - EXIT
+  pass "team scopes: private sessions, turns, digest and notes; lessons shared on two people's evidence or approval; owner-only approval; per-person limits; revocation"
+fi
+
 if [ -n "${WATCHTOWER_INFORM_URL:-}" ]; then
   IB="$WATCHTOWER_INFORM_URL"
   ipost() { curl -sS -f "${AUTH[@]}" -X POST "$IB$1" -H 'Content-Type: application/json' -d "$2"; }

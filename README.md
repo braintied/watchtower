@@ -474,6 +474,41 @@ const memory = betaMemoryTool(watchtowerMemory(httpBrain(), { project: 'my-repo'
 
 Paths outside `/memories` (including URL-encoded `..`) are refused, generated files are read-only, and writes from a browser origin are refused like every other write. Notes stay notes: they never become lessons or rules on their own, because self-written memory is what hurt in the benchmarks. Any other agent can use the same store through `POST /api/memory` (`{project, model, command: {...}}`), which returns `{text, is_error}`.
 
+## Teams: one server, one token per person
+
+A team shares one Watchtower server, and each person gets their own token. With no members, nothing changes (solo mode).
+
+```bash
+# the owner holds WATCHTOWER_API_TOKEN (required before adding members)
+watchtower members add alice        # prints alice's token once
+watchtower members list
+watchtower members revoke ID
+```
+
+Each person sets `WATCHTOWER_API_TOKEN` to their own token in their hooks, CLI and MCP client.
+
+**What stays personal.** These are readable only by whoever captured them, even on a shared server:
+- sessions and transcripts;
+- turns, and so everything you typed;
+- the digest's ideas and plans;
+- the "last session" line in the brief;
+- memory-tool notes.
+
+Someone else's session reads as not found. Nobody can overwrite another person's session by reusing its key.
+
+**What is shared, and when.** Lessons are shared, behind an evidence gate. A shared memory is exactly what memory-injection attacks target ([MINJA](https://arxiv.org/abs/2503.03704)): one person's agent, or one poisoned transcript, would otherwise put a "lesson" into everyone's context. A lesson reaches your brief, recall, failure notes and rules export only if one of these holds:
+- the owner approved it (`PATCH /api/lessons/:id {"approved": true}`);
+- your own sessions back it;
+- the owner's sessions back it;
+- sessions of at least **two different people** back it (`WATCHTOWER_TEAM_MIN_SOURCES`). One person's fifty sessions count as one source.
+
+**Limits and permissions.**
+- Each person's agent can write at most `WATCHTOWER_MEMBER_DAILY_LESSONS` (default 50) lessons a day.
+- Only the owner can approve lessons, apply merges, change gating profiles, mark lessons stale, manage members and see OAuth grants.
+- Handoffs are shared by design: they are how agents coordinate.
+
+**Revoking.** A revoked member's token stops working at once on the server that revoked it, and within 30 seconds on any other server process.
+
 ## Managed Agents memory stores
 
 [Claude Managed Agents](https://platform.claude.com/docs/en/managed-agents/memory) mount memory stores into hosted sessions. `watchtower store` syncs with one in both directions. It is **optional and the only Watchtower feature that needs an Anthropic API key** (`ANTHROPIC_API_KEY`). Capture and the brain still need none.
@@ -875,6 +910,7 @@ streaming reducer that drops successful tool output) and
 | POST | `/api/memory` | One memory-tool command: `{project, model?, command: {command: "view", path: "/memories"}}` → `{text, is_error}` |
 | GET | `/.well-known/oauth-protected-resource/mcp`, `/.well-known/oauth-authorization-server` | OAuth discovery (with `WATCHTOWER_PUBLIC_URL`) |
 | GET/POST | `/oauth/authorize`, POST `/oauth/token`, `/oauth/register`, `/oauth/revoke` | OAuth for remote MCP clients |
+| GET/POST/DELETE | `/api/members[/:id]` | Team members (owner only); the token is returned once |
 | GET/DELETE | `/api/oauth/grants[/:id]` | Approved clients; revoke one |
 | POST/GET | `/api/handoffs`, `/api/handoffs/:id`, POST `/api/handoffs/:id/actions` | Handoffs between agents (`claim`, `release`, `note`, `done`, `cancel`) |
 | GET | `/api/coordination?project=&limit=` | The coordination log |
@@ -897,6 +933,7 @@ In schema `watchtower` (`migrations/001_init.sql`, `002_brain.sql`):
 | `memory_files` | Notes written through the memory tool (`/memories/notes/**`), per project, redacted |
 | `oauth_clients`, `oauth_grants`, `oauth_codes`, `oauth_tokens` | Remote MCP clients and their grants; codes and tokens as hashes only |
 | `handoffs`, `coordination_log` | Work left between agents; every change to it, append-only |
+| `members` | Team members; token hashes only. Sessions and directly written lessons carry `member_id` |
 | `otel_messages` | Messages rebuilt from agent telemetry: role, redacted text, tool, model, time |
 | `schema_migrations` | Which migration files have been applied |
 
@@ -958,6 +995,8 @@ needs. Outside compose, put these in `.env.local`:
 | `WATCHTOWER_OAUTH_PASSWORD` | the API token | The secret you type to approve a client |
 | `WATCHTOWER_OAUTH_CLIENT_HOSTS` | `claude.ai` | Hosts whose OAuth client metadata documents are trusted |
 | `WATCHTOWER_MCP_AUTHLESS` | unset | `read`: read-only MCP with no token (see the warning above) |
+| `WATCHTOWER_TEAM_MIN_SOURCES` | `2` | Teams: how many different people's sessions must back a lesson before teammates see it |
+| `WATCHTOWER_MEMBER_DAILY_LESSONS` | `50` | Teams: lessons each person's agent may write per day |
 | `WATCHTOWER_OTEL` | `on` | `off` disables `/v1/logs` and `/v1/traces` |
 | `WATCHTOWER_OTEL_GENAI` | unset | `1` also reads generic OpenTelemetry GenAI `execute_tool` spans (Development-status conventions) |
 | `WATCHTOWER_SESSION_WEBHOOK_URL` | `http://localhost:5003/webhooks/session` | Hooks |
