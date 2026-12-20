@@ -203,7 +203,7 @@ your agent  -->  hook or adapter on your machine  -->  YOUR server :5003  -->  Y
 - The default webhook is `http://localhost:5003/webhooks/session`, the
   process you started.
 - If `WATCHTOWER_SESSION_WEBHOOK_URL` names Braintied's own indexer
-  (`ora-watchtower.fly.dev` or `ora-watchtower.internal`),
+  (`ora-watchtower.fly.dev`, `ora-watchtower.internal`, `watchtower.svc.braintied.com` or `watchtower-svc.braintied.com`),
   `hooks/lib/refuse-hosted.sh` skips the POST and prints why. Your
   transcript does not leave your machine by mistake.
 - `SUPABASE_URL` / `SUPABASE_SERVICE_KEY` must name a database you
@@ -449,7 +449,7 @@ stays private. You can build those on the rows this client writes.
 | [braintied/watchtower](https://github.com/braintied/watchtower) | This repository |
 | `@braintied/watchtower-capture` | This code on [GitHub Packages](https://github.com/orgs/braintied/packages/npm/package/watchtower-capture) |
 | `@braintied/watchtower` | Braintied's private fleet package. Installing it does not give you our indexer |
-| `ora-watchtower.fly.dev` | Braintied's hosted indexer. The hook refuses it |
+| `ora-watchtower.fly.dev`, `watchtower.svc.braintied.com`, `watchtower-svc.braintied.com` | Braintied's hosted indexer. The hook refuses it |
 | [Releases](https://github.com/braintied/watchtower/releases) | Tagged snapshots of this tree |
 
 To install the capture code as a package (no server):
