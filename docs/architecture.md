@@ -37,7 +37,7 @@ Fly.io) live in [README.md](../README.md). Agents:
 | Their Postgres + PostgREST | compose, or a host they pick | No | No |
 | Local Inngest | compose port 8288 | No | No |
 | Fly.io / Render / a VM | only if they want a public URL | No | Only if they pick that host |
-| `ora-watchtower.fly.dev` | Braintied | No | Never. The hook refuses it |
+| `ora-watchtower.fly.dev`, `watchtower.svc.braintied.com`, `watchtower-svc.braintied.com` | Braintied | No | Never. The hook refuses it |
 
 `src/index.ts` is the leftover local server. Sync does not overwrite
 it. Its webhook `source` enum matches `CODING_SESSION_SOURCES` in

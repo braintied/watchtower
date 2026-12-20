@@ -27,7 +27,7 @@ requirement, and it does not lock them to Anthropic.
 
 ## What you are not connecting
 
-- `ora-watchtower.fly.dev` or `ora-watchtower.internal`
+- `ora-watchtower.fly.dev`, `ora-watchtower.internal`, `watchtower.svc.braintied.com` or `watchtower-svc.braintied.com`
 - Any Braintied-hosted database
 - Floor, board, manage, recall, journeys, error fingerprints
 - A shared tenancy on our Fly app
@@ -61,7 +61,7 @@ The human may not know these names. Do not skip the sentence.
 | [Hono](https://hono.dev/) | The HTTP framework in `src/index.ts` | no |
 | [Fly.io](https://fly.io/docs/launch/deploy/) | One company that will rent them a public URL. Not required. Not our app | only if they pick Fly |
 | [Render](https://render.com/docs/deploys) | Same job as Fly, different vendor | only if they pick Render |
-| `ora-watchtower.fly.dev` | Braintied's hosted indexer. Refuse it | never |
+| `ora-watchtower.fly.dev`, `watchtower.svc.braintied.com`, `watchtower-svc.braintied.com` | Braintied's hosted indexer. Refuse it | never |
 
 Capture does not call a model. The leftover analyzer currently talks
 to Anthropic and Voyage **if** those keys are set. Leave them empty.
@@ -180,7 +180,7 @@ They do not need Fly if localhost is enough.
 | `hooks/lib/session-key.sh` | `source:<uuid>`, process walk, no event whitelist |
 | `hooks/lib/session-key.test.sh` | must-fire / must-not-fire for the walker |
 | `hooks/lib/project-slug.sh` | shell half of the resolver, cache, `cwd_is_repo` |
-| `hooks/lib/refuse-hosted.sh` | refuse `ora-watchtower.fly.dev` / `.internal` |
+| `hooks/lib/refuse-hosted.sh` | refuse `ora-watchtower.fly.dev` / `.internal` / `watchtower.svc` / `watchtower-svc` |
 | `hooks/grok/session-event.json` | Grok CLI PostToolUse fragment |
 | `hooks/session-ingest.sh` | OSS Stop hook, webhook only |
 | `hooks/session-track.sh` | SessionStart. Still `encoded-cwd/session-id` |
